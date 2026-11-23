@@ -195,3 +195,27 @@ func TestThroughputETADoesNotOverflow(t *testing.T) {
 		t.Errorf("eta = %v, want 10s", eta)
 	}
 }
+
+// A cancel that arrives after every unit finished stopped nothing: the
+// summary says complete, not canceled. Seen on a real run, where a 40 MiB
+// download was all on disk and renamed into place when the cancel landed,
+// and the report still said "Download canceled."
+func TestSummaryTextCancelAfterTheLastItem(t *testing.T) {
+	d := ops.Descriptor{Kind: ops.KindDownload, TotalItems: 2}
+	if got := SummaryText(d, ops.Result{Done: 2, Canceled: true}); !strings.Contains(got, "Download complete") || strings.Contains(got, "canceled.") {
+		t.Errorf("all done, then cancelled:\n%s", got)
+	}
+	if got := SummaryText(d, ops.Result{Done: 1, Skipped: 1, Canceled: true}); !strings.Contains(got, "Download complete") {
+		t.Errorf("done plus skipped, then cancelled:\n%s", got)
+	}
+	if got := SummaryText(d, ops.Result{Done: 1, Canceled: true}); !strings.Contains(got, "Download canceled.") {
+		t.Errorf("cancelled part-way:\n%s", got)
+	}
+	failed := ops.Result{Done: 1, Canceled: true, Failures: []ops.Failure{{Label: "k", Err: errors.New("x")}}}
+	if got := SummaryText(d, failed); !strings.Contains(got, "Download canceled.") {
+		t.Errorf("a failure and a cancel:\n%s", got)
+	}
+	if got := SummaryText(ops.Descriptor{Kind: ops.KindDownload}, ops.Result{Canceled: true}); !strings.Contains(got, "Download canceled.") {
+		t.Errorf("no items known:\n%s", got)
+	}
+}

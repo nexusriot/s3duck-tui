@@ -12,15 +12,20 @@ Layered by **testability seam** rather than by MVC letter: what a package depend
 cmd/s3duck-tui/main.go
         │
         ▼
+internal/headless        ← ls / cat / cp / rm / presign without the TUI. No tview.
 internal/controller      ← app state, keybindings, screen wiring (the remaining glue)
    ├── internal/session   ← Pane: location, listing, selection, history. No tview.
    ├── internal/ops       ← Download/Upload/Copy/Sync as values over narrow S3 ports. No tview.
    ├── internal/jobs      ← transfer queue, status badge, completion notices. No tview.
    ├── internal/model     ← S3 SDK wrapper, all network I/O
    ├── internal/config    ← JSON profile persistence
+   ├── internal/profile   ← stored profile → model connection; which profile -p names
+   ├── internal/qrterm    ← QR codes as half-block text
+   ├── internal/imgterm   ← image decode/scale, half blocks, Kitty / iTerm2 / Sixel
    ├── internal/utils     ← small helpers (path split, rand string, clipboard)
    └── internal/ui/
         ├── shell        ← overlay stack + the non-blocking UI update queue
+        ├── theme        ← palettes, theme.json, the colour-remapping screen
         ├── widgets      ← pure tview widget construction, no business logic
         ├── flows        ← the one Runner that drives any ops.Operation
         └── screens      ← self-contained overlay screens (transfers)
@@ -31,11 +36,14 @@ internal/controller      ← app state, keybindings, screen wiring (the remainin
 | `session` | `model`'s plain types only (`*model.Object`) | plain unit tests |
 | `jobs` | nothing | plain unit tests |
 | `ops` | narrow S3 ports, a `Reporter` (and `model`'s types) | fake store + recording reporter |
+| `headless` | `profile`, `model`, `config` | the real SDK against an in-memory S3 fake |
+| `qrterm`, `imgterm` | nothing networked | plain unit tests |
+| `ui/theme` | tcell | unit tests on a tcell simulation screen |
 | `ui/*` | tview | by hand, plus unit tests for the pure render helpers |
 
 DESIGN.md used to argue that `internal/controller` had to be large "because the modal flows are deeply coupled to tview's callback/page model; splitting them would mean passing around opaque page/modal handles". The premise was right and the conclusion was not — see [REFACTOR.md](REFACTOR.md). Handles had to be passed because an operation asked the user questions by *calling into* tview; once an operation emits an `ops.Question` and blocks on the answer instead, it needs no handle at all, and one runner renders every question for every operation.
 
-What is left in `internal/controller` is wiring, and it is still split by feature: `controller.go` (browser screen, navigation, listing, copy/move/rename/delete, search) plus `profiles.go` (the profiles screen), `sync.go`, `objectmeta.go`, `versions.go`, `keymap.go`, `listing.go`, `opresult.go`, `localpane.go`, `usage.go`, `preview.go`, `edit.go`, `match.go`, `guard.go`, `trash.go`, `verify.go`, `notify.go`, `audit.go`, `options.go`, `crossprofile.go`, `duplicates.go`, `overwrite.go` and `columns.go`. `internal/model` mirrors the shape: `model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go`, `checksum.go` and `local.go`.
+What is left in `internal/controller` is wiring, and it is still split by feature: `controller.go` (browser screen, navigation, listing, copy/move/rename/delete, search) plus `profiles.go` (the profiles screen), `sync.go`, `objectmeta.go`, `versions.go`, `keymap.go`, `listing.go`, `opresult.go`, `localpane.go`, `usage.go`, `preview.go`, `imagepreview.go`, `edit.go`, `newobject.go`, `qrcode.go`, `themes.go`, `match.go`, `guard.go`, `trash.go`, `verify.go`, `notify.go`, `audit.go`, `options.go`, `crossprofile.go`, `duplicates.go`, `overwrite.go` and `columns.go`. `internal/model` mirrors the shape: `model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go`, `checksum.go` and `local.go`.
 
 The tree is `gofmt`-, `go vet`- and `staticcheck`-clean; keep it that way. Controller actions that report exclusively through modals (`Delete`, `Upload`) return nothing rather than an always-nil `error`, so a caller can't be misled into writing a dead error branch.
 
@@ -682,6 +690,40 @@ by name.
 `e` loads a small object into memory (`GetObjectContent`, 1 MiB cap enforced against both the reported length and the actual body — a lying backend must not balloon the process), sniffs for NUL bytes with git's binary heuristic, writes a 0600 temp file, and hands the terminal to `$EDITOR` (→ `$VISUAL` → `vi`) via `Application.Suspend` — which takes the app's own locks and is safe to call from the download goroutine. On a changed file the body is written back with `PutBytes`, which carries what the GET reported: Content-Type, Cache-Control, Content-Disposition/Encoding/Language, user metadata, the storage class (omitting it would demote to STANDARD — the same trap `PutObjectMeta` guards), and the tag set (fetched only when the GET reported a `TagCount`, so tag-less backends are never asked). It is a fresh PUT rather than a copy, so it is not quite everything: Expires and the website redirect are not carried, and the encryption is the profile's choice (or the bucket default), not the source object's own SSE-KMS key. An unchanged file uploads nothing.
 
 Saving is guarded against the **lost update**: the ETag captured at download time is compared (HEAD) against the object's current ETag just before the PUT — the editor may sit open for minutes while a backgrounded sync rewrites the key. The guard fails closed: a HEAD that fails (the object was deleted meanwhile, or the request errored) is a version the user never saw just as much as a changed ETag is, and saving anyway used to recreate or overwrite the key. On a mismatch, a failed HEAD, and any upload failure, the save is refused and the temp file is *kept*, with its path in the error, so the user's edit is never destroyed along with the conflict. The one case that still saves without a comparison is an object whose GET returned no ETag at all — there is nothing to compare against. A HEAD-compare rather than `If-Match`: conditional-PUT support is spotty across S3-compatible backends, and a narrowed race window with universal compatibility beats an atomic guard that only works on AWS.
+
+## New object from $EDITOR (`internal/controller/newobject.go`)
+
+`n` is `e`'s create-only twin and shares its editor plumbing (`editorCommand`, `tempSuffix`, `runEditor`). The key is asked first, so the temp file carries the right extension and the editor its syntax. Two HEADs bracket the editor: one before it opens (an existing key is refused there — `e` is the way to change it — rather than after the user has written something), and one before the PUT, because the editor may sit open for minutes. Both treat anything but *found* / *not found* as a refusal (`keyFree`): creating blind on a failed check could replace an object the HEAD failed to see. Like the editor's lost-update guard this is a narrowed window, not an atomic `If-None-Match`, for the same compatibility reason. A refusal or failed upload after the editor ran keeps the temp file and names it. The PUT is `PutBytes` with an empty `ObjectContent`, so `applyPutForKey` derives the Content-Type from the key and the profile's SSE and checksum apply — the same as an upload. An empty file creates nothing.
+
+## QR codes (`internal/qrterm`, `internal/controller/qrcode.go`)
+
+A link made over SSH has nowhere to go: the clipboard is the local machine's. `showLink` copies the link as before and then offers it as a QR code. `qrterm` encodes with `rsc.io/qr`, Medium error correction when it fits in the same symbol as Low (free robustness) and Low otherwise — a presigned link with an SSO session token is over 1.5 KB. Two modules share a cell through `▀`/`▄`/`█`, which keeps the code square, with a 2-module quiet zone (the standard's 4 does not fit a long link on an ordinary terminal; phones read 2). The colours are written as RGB (`[#000000:#ffffff]`), not as names, so a theme — which remaps names — can never invert it, and the headless form uses explicit ANSI black on bright white for the same reason. A code that does not fit is refused with the size it needs (`qrFit`): a cut-off code scans as nothing. The size is named for the terminal, frame chrome included (`widgets.Chrome`), so a window enlarged to it is enough. For the same reason, an open code whose overlay the terminal shrinks below it is swapped for a notice (`qrView`) and comes back when the window grows.
+
+## Image preview (`internal/imgterm`, `internal/controller/imagepreview.go`)
+
+`P` routes an object to the image path by its name, or — after the usual head read — by the Content-Type the server reported. An image cannot be drawn from its head, so it is fetched whole through `OpenObject` with a 32 MiB cap, and `Decode` reads the header (`image.DecodeConfig`) before any pixel is allocated, refusing more than 50 megapixels: a tiny PNG can declare 100 000 × 100 000.
+
+A file whose name or type said "image" but that no decoder recognises (`image.ErrFormat`: a `.png` holding text, an `image/png` that is HTML) falls back to the text / hexdump preview; one that is an image but broken is reported.
+
+The overlay fills the page area as it is at each draw (`pushRaw`), not a size fixed when it opened. Every centred modal follows the same rule now: `centerModal` treats its size as a ceiling re-applied at each draw, so an overlay opened on a big terminal stays inside a smaller one with its border, rather than drawing over the header.
+
+Inside the TUI an `imageBox` primitive draws half blocks — the upper pixel as `▀`'s foreground, the lower as its background, in RGB — and refits on every size change. Downscaling is a box average (`Resize`): a photo into a pane is a 30–50× reduction, where point or bilinear sampling shimmers. Transparency is composited onto mid grey, which reads as "nothing" against dark and light pictures alike.
+
+`f` uses a real graphics protocol: Kitty (PNG in 4 KiB chunks, `q=2` so the terminal does not answer on stdin, placed in a cell box), iTerm2 (OSC 1337, `preserveAspectRatio`), or Sixel (a fixed 6×6×6 cube, run-length encoded, no dithering). Those are escape sequences the cell model knows nothing about, so the TUI is suspended while one is on screen, as for the editor. The protocol is detected from what the terminal announces (`TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `KONSOLE_VERSION`, `WT_SESSION`) — a query round-trip is impossible while the TUI owns stdin — and is *none* under tmux or screen, which swallow graphics without passthrough; `S3DUCK_IMAGE_PROTOCOL` overrides. Sixel is the one protocol in pixels, so it needs the cell size: `CellPixels` asks `TIOCGWINSZ` on Unix and falls back to 10×20.
+
+## Themes (`internal/ui/theme`, `internal/controller/themes.go`)
+
+The app names colours in three ways — tview's `Styles`, widget colours set in code, and some two hundred inline tags (`[white]`, `[red]`) — and every one of them is one of the sixteen named terminal colours. A theme is therefore a palette, not a style sheet: a map from those names to what to draw, applied by a `tcell.Screen` wrapper (`theme.Screen`) that rewrites each cell's style in `SetContent`, `Fill` and `SetStyle`. Nothing that draws knows a theme exists, and a widget added later is themed without a change. `Clear` is overridden to fill with the themed background, since tcell's own clears to the default style.
+
+tview reads cells back (`GetContent`) and redraws them, so a style may pass through the map twice; every target is resolved to RGB or `ColorDefault` and never to another name, which makes the second pass a no-op. RGB colours are not names, so pictures and QR codes are left alone. The `default` theme is the identity and does not wrap the screen at all, so the default path is byte-for-byte what it was. The screen is handed to tview (`SetScreen`, which initialises it) just before `Run`.
+
+`--theme` / `S3DUCK_THEME` name a built-in and skip `theme.json`, so the flag always means what it says; otherwise the file names the base and overrides colours. An unknown explicit name is a usage error (exit 2, checked in `ValidateLaunch`); everything wrong in the file is a startup warning and the usable part still applies — the keymap's rule.
+
+## Headless commands (`internal/headless`, `internal/profile`)
+
+`s3duck-tui CMD …` with `CMD` first (`ls`, `cat`, `cp`, `rm`, `presign`) runs without the TUI. The word cannot be mistaken for the TUI's location argument, which is always an `s3://` URI, and `cli.Parse` points a misplaced one back to the front. Profile selection and the profile-to-connection mapping moved out of the controller into `internal/profile` (`Resolve`, `ModelConfig`) so the two front ends cannot drift — the class of bug that once left cross-profile copies unthrottled. Every write goes through the model calls the TUI uses (`UploadFile`, `CopyObjectSized`, `DeleteKey` / `Delete`), so Content-Type detection, SSE, checksums and the throttle apply unchanged, and the read-only flag is checked before each writing command. Safe delete is not reimplemented: `rm` on a trash profile refuses without `--permanent`, because a script that believed its deletes were recoverable would be worse off than one told they are not.
+
+Downloads go through a hidden temp file in the target directory, renamed only when complete. A recursive download checks every key's tail with `safeRel`: keys are arbitrary, and `../../.bashrc` is a legal one. A recursive copy carries on past a failed item and exits 1 at the end with the count. Data goes to stdout and progress to stderr, so `cat` and `cp … -` pipe cleanly, and `cp - s3://…` uploads stdin (`UploadReader`: 16 MiB parts, so a stream of unknown length reaches 156 GiB inside the 10 000-part limit; the key must be spelled out). `ls` of a location that holds nothing exits 1, as `aws s3 ls` does, so a script can test for a key; an empty bucket and an empty folder (its marker object) do not. S3 failures are printed by meaning — `explain` swaps the SDK's `operation error … RequestID … HostID` text for `no such object`, `no such bucket`, `access denied` or the code and message, keeping the URI the command wrapped around it. Status 2 is a usage mistake, as for the TUI's flags; a Ctrl-C is reported as `interrupted` with status 130 (128 + SIGINT), not as the `context canceled` of whatever call it cut short. A recursive upload walks regular files only and names each symlink or special file it skips, so a copy that left something out does not look complete. The tests drive `Run` against `fakes3_test.go`, an in-memory path-style S3 that the real SDK talks to (including `aws-chunked` upload bodies); anything it does not implement answers 501, so a command that starts using a new call fails there rather than passing against nothing.
 
 ## Cross-profile copy
 
@@ -1651,6 +1693,9 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | **The keymap covers the browser only** | `keys.json` rebinds the browser's actions; the profiles screen and the modal overlays keep their built-in keys. Rebinding a chord the modals also use (Esc, Enter) affects only the browser. |
 | **The activity log is append-only and unencrypted** | It records profile and bucket names, the object name for single-object actions and each downloaded key, and counts for bulk ones (a folder delete or copy, a sync) — never credentials — at mode 0600, rotated once at 2 MiB. Delete the file to clear it; there is no in-app purge. |
 | **Ctrl+C does not save the location** | tview handles Ctrl+C by stopping the application directly, past `Stop`, so the last location is not written; quit with Ctrl+Q to keep it. |
+| **Headless commands are one profile, one object at a time** | `cp` between buckets is a server-side copy, so it stays inside one profile (`>` in the TUI streams across profiles); recursive copies do not use `transfer_workers`; there is no headless `sync` yet. A hard-killed download leaves its hidden temp file. |
+| **The full-resolution image view guesses the cell size** | Where the terminal reports no pixel size, Sixel output assumes 10×20-pixel cells and may come out smaller or larger than the screen; Kitty and iTerm2 scale by cells and are unaffected. Detection cannot see through tmux or screen. An animated GIF shows its first frame. |
+| **A theme is chosen at startup** | There is no in-app switcher; restart with another `--theme`. A terminal without truecolor approximates the RGB palettes with its nearest colours. |
 | **The version diff is bounded by line count** | `unifiedDiff`'s LCS table is quadratic in lines, so `maxDiffCells` (4 Mi cells, two ~2 000-line files) bounds it rather than the 1 MiB body cap, which would permit a multi-gigabyte table. A larger pair is declined with both line counts named; download the two versions and diff them locally. |
 
 ---

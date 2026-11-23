@@ -50,6 +50,7 @@ const (
 	actMeta           actionID = "metadata"
 	actStorageClass   actionID = "storage-class"
 	actEdit           actionID = "edit"
+	actNewObject      actionID = "new-object"
 	actDuplicates     actionID = "duplicates"
 	actSync           actionID = "sync"
 	actCompare        actionID = "compare-panes"
@@ -138,6 +139,7 @@ func defaultBindings() []defaultBinding {
 		{actMeta, "m", false, "metadata and tags"},
 		{actStorageClass, "c", false, "storage class / restore"},
 		{actEdit, "e", false, "edit in $EDITOR"},
+		{actNewObject, "n", false, "new object, written in $EDITOR"},
 		{actDuplicates, "D", false, "find duplicates"},
 		{actSync, "Ctrl+E", false, "sync"},
 		{actCompare, "=", false, "compare the two panes"},

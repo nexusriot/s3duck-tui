@@ -142,3 +142,17 @@ func TestUsageErrorText(t *testing.T) {
 		t.Errorf("error text = %q, want %q", err, "unknown flag --nope")
 	}
 }
+
+func TestParsePointsMisplacedCommandsFirst(t *testing.T) {
+	_, err := Parse([]string{"-p", "prod", "ls"})
+	if err == nil || !strings.Contains(err.Error(), "must come first") {
+		t.Errorf("got %v", err)
+	}
+	o, err := Parse([]string{"--theme", "gruvbox"})
+	if err != nil || o.Theme != "gruvbox" {
+		t.Errorf("--theme: %+v %v", o, err)
+	}
+	if _, err := Parse([]string{"--theme="}); err == nil {
+		t.Error("empty --theme accepted")
+	}
+}

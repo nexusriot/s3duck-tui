@@ -23,6 +23,9 @@ coverage.out
 # a local pane) points inside the checkout.
 *.s3duck-part
 *.s3duck-resume
+# A headless `cp` downloads into a hidden temp file beside its target
+# (".name.s3duck-<random>"), removed on every exit but a hard kill.
+.*.s3duck-*
 
 # macOS writes these into any directory it browses, and this project ships
 # darwin builds.

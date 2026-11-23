@@ -155,10 +155,14 @@ func (c *Controller) makeUploadLink(mdl *model.Model, bucket *model.Object, key 
 		var lay *shell.Layer
 		tv := tview.NewTextView().SetDynamicColors(true).SetWrap(true).SetWordWrap(false)
 		tv.SetText(text)
-		tv.SetBorder(true).SetTitle(" Upload link (Esc/Enter closes) ")
+		tv.SetBorder(true).SetTitle(" Upload link (q: QR code · Esc/Enter closes) ")
 		tv.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
 			if ev.Key() == tcell.KeyEsc || ev.Key() == tcell.KeyEnter {
 				lay.Close()
+				return nil
+			}
+			if ev.Key() == tcell.KeyRune && ev.Rune() == 'q' {
+				c.showQR("Upload link — "+uri, link)
 				return nil
 			}
 			return ev

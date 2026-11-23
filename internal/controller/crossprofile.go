@@ -14,6 +14,7 @@ import (
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/jobs"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/profile"
 	"github.com/nexusriot/s3duck-tui/internal/ui/flows"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 )
@@ -35,24 +36,9 @@ func crossDstKey(srcPrefix, dstPrefix, key string) string {
 }
 
 // modelConfigFor translates a stored profile into the model's connection
-// config. It is the single place that mapping lives, so opening a profile and
-// building a second client for a cross-profile copy can't drift on which
-// options they honour — the bug that class of duplication produced before was
-// a cross-profile copy running unthrottled because only Duck read the cap.
+// config; see profile.ModelConfig, which the headless commands share.
 func modelConfigFor(p *cfg.Config) model.Config {
-	mc := model.NewConfig(
-		p.BaseUrl, p.Region, p.AccessKey, p.SecretKey, p.SessionToken,
-		!p.IgnoreSsl, p.MaxBytesPerSec)
-	mc.AWSProfile = p.AWSProfile
-	mc.Anonymous = p.Anonymous
-	mc.PublicBuckets = p.PublicBuckets
-	mc.Write = model.WriteOptions{
-		DetectMime:        !p.NoMimeDetect,
-		SSE:               p.SSE,
-		SSEKMSKeyID:       p.SSEKMSKeyID,
-		ChecksumAlgorithm: p.ChecksumAlgo,
-	}
-	return mc
+	return profile.ModelConfig(p)
 }
 
 // modelForProfile builds an independent client for another profile, the same

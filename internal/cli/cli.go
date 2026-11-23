@@ -99,6 +99,10 @@ type Options struct {
 	// Notify is the notification mode; empty means "not given on the command
 	// line", so the environment variable can still decide.
 	Notify string
+	// Theme names a built-in colour theme; empty means "not given", so
+	// S3DUCK_THEME and then theme.json decide. Checked against the built-ins
+	// by the controller, which owns them.
+	Theme string
 	// Version and Help print and exit without starting the TUI.
 	Version bool
 	Help    bool
@@ -171,6 +175,11 @@ func Parse(args []string) (Options, error) {
 					err = usageErr("%v", err)
 				}
 			}
+		case "theme":
+			o.Theme, err = takeValue()
+			if err == nil && strings.TrimSpace(o.Theme) == "" {
+				err = usageErr("%s needs a theme name", a)
+			}
 		case "v", "version":
 			if hasValue {
 				return o, usageErr("%s takes no value", a)
@@ -193,6 +202,9 @@ func Parse(args []string) (Options, error) {
 	case 0:
 	case 1:
 		u, err := ParseS3URI(positional[0])
+		if err != nil && isSubcommand(positional[0]) {
+			return o, usageErr("%s is a command and must come first: %s ...", positional[0], positional[0])
+		}
 		if err != nil {
 			return o, usageErr("%v", err)
 		}
@@ -201,6 +213,17 @@ func Parse(args []string) (Options, error) {
 		return o, usageErr("one location at most, got %d: %s", len(positional), strings.Join(positional, " "))
 	}
 	return o, nil
+}
+
+// isSubcommand reports whether word is one of the headless commands, for the
+// error that says where it goes. The list is the headless package's; it is
+// repeated here because cli must not import anything that talks to S3.
+func isSubcommand(word string) bool {
+	switch word {
+	case "ls", "cat", "cp", "rm", "presign":
+		return true
+	}
+	return false
 }
 
 // Usage is the --help text. prog is the program name as invoked.
@@ -215,6 +238,9 @@ Flags:
       --notify MODE    desktop notice when a background job finishes:
                        %[2]s
                        (default auto; also S3DUCK_NOTIFY)
+      --theme NAME     colour theme: default | terminal | light |
+                       solarized-dark | gruvbox (also S3DUCK_THEME;
+                       otherwise ~/.config/s3duck-tui/theme.json)
   -v, --version        print the version and exit
   -h, --help           print this help and exit
 

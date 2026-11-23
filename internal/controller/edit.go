@@ -75,6 +75,21 @@ func tempSuffix(key string) string {
 	return ""
 }
 
+// runEditor hands the terminal to the editor on path and restores the TUI
+// when it exits. suspended is false when the UI could not be suspended (the
+// editor never ran). Safe from any goroutine: Suspend takes the app's own
+// locks.
+func (c *Controller) runEditor(editor string, editorArgs []string, path string) (suspended bool, runErr error) {
+	suspended = c.view.App.Suspend(func() {
+		cmd := exec.Command(editor, append(editorArgs, path)...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		runErr = cmd.Run()
+	})
+	// Repaint after the editor owned the screen.
+	c.shell.Do(func() {})
+	return suspended, runErr
+}
+
 // EditObject opens the highlighted object in $EDITOR: download to a temp file,
 // suspend the TUI while the editor owns the terminal, and re-upload on change
 // with the Content-Type and user metadata preserved. Guarded by a size cap and
@@ -146,17 +161,7 @@ func (c *Controller) EditObject() {
 			return
 		}
 
-		// Suspend hands the terminal to the editor and restores the TUI when it
-		// exits. Safe from this goroutine: Suspend takes the app's own locks.
-		var runErr error
-		suspended := c.view.App.Suspend(func() {
-			cmd := exec.Command(editor, append(editorArgs, tmpPath)...)
-			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-			runErr = cmd.Run()
-		})
-		// Repaint after the editor owned the screen.
-		c.shell.Do(func() {})
-
+		suspended, runErr := c.runEditor(editor, editorArgs, tmpPath)
 		if !suspended {
 			c.error("Edit", fmt.Errorf("could not suspend the UI"))
 			return

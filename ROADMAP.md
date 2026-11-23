@@ -5,7 +5,34 @@ Known constraints live in [DESIGN.md](DESIGN.md); user-facing docs in [README.md
 
 ## Delivered in this round
 
-**Two accounts, resume, export** — 0.14.0, 2026-11-01; design notes in
+**Links, pictures, colours and scripts** — 0.15.0, 2026-11-23; design notes in
+DESIGN.md (*QR codes*, *New object from $EDITOR*, *Image preview*, *Themes*,
+*Headless commands*), limitations in its table
+
+- **QR codes** for presigned and public links (the link dialog's *QR code*
+  button, `q` on the upload-link panel, `presign --qr`), black on white
+  whatever the theme, refused with the size it needs when it cannot fit.
+- **New object from `$EDITOR`** (`n`) — create-only, checked before the editor
+  opens and again before the upload; refusals keep the text in a temp file.
+- **Image preview** — half blocks in the TUI for PNG / JPEG / GIF / WebP /
+  BMP; `f` for full resolution over Kitty, iTerm2 or Sixel.
+- **Colour themes** — five built-ins plus `theme.json`, applied as a palette
+  at the screen, so nothing that draws needs to know about them.
+- **Headless commands** — `ls`, `cat`, `cp`, `rm`, `presign` over a stored
+  profile, with its guards.
+
+Known limits of this round:
+
+- Headless `cp` between buckets is server-side and so stays inside one
+  profile (no cross-profile copy), and there is no headless
+  `sync` yet — see *Saved sync jobs*. Recursive copies run one object at a
+  time; `transfer_workers` is not used.
+- The full-resolution image view assumes a 10×20-pixel cell where the terminal
+  does not report its size (Kitty and iTerm2 scale by cells and are not
+  affected; Sixel is). An animated GIF shows its first frame.
+- A theme is chosen at startup; there is no in-app switcher.
+
+**The previous round: two accounts, resume, export** — 0.14.0, 2026-11-01; design notes in
 DESIGN.md (*Panes on different profiles*, *Resume*, *Export a listing*)
 
 - **Dual panes on different profiles** (`, o`) — a client per pane; Tab
@@ -154,7 +181,10 @@ for each are in DESIGN.md, and the new limitations they carry are in its table.
   size/date predicates (`>100M`, `<2025-01-01`). The query syntax (text / glob /
   `re:`) is in place; this is the predicate half.
 - **Saved sync jobs** `[S]` — persist local dir + direction + destination + the
-  exclude list per profile (the `Bookmarks` pattern), re-run from the palette.
+  exclude list per profile (the `Bookmarks` pattern), re-run from the palette
+  and from the command line (`s3duck-tui sync --job NAME`, next to the other
+  headless commands). Needs the scan / plan / apply in `controller/sync.go`
+  lifted out of the controller first, the way `ops` took the transfers.
 - **Preview a zip's directory** `[S]` — a zip's directory is at its end, so
   the head-only preview cannot list one; a second ranged GET of the last 64 KiB
   (the end-of-central-directory record, then the directory) can.

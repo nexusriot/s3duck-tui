@@ -12,6 +12,7 @@ import (
 	"github.com/nexusriot/s3duck-tui/internal/cli"
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/profile"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 	u "github.com/nexusriot/s3duck-tui/internal/utils"
 )
@@ -24,42 +25,18 @@ import (
 // location alone is enough when there is only one profile to open it in;
 // with several, guessing would browse the wrong account.
 func resolveLaunchProfile(profiles []*cfg.Config, name string, haveLocation bool) (*cfg.Config, error) {
-	if name != "" {
-		for _, p := range profiles {
-			if p.Name == name {
-				return p, nil
-			}
-		}
-		return nil, fmt.Errorf("no profile named %q (configured: %s)", name, profileNameList(profiles))
-	}
-	if !haveLocation {
-		return nil, nil
-	}
-	switch len(profiles) {
-	case 0:
-		return nil, fmt.Errorf("no profiles are configured, so there is nothing to open the location with")
-	case 1:
-		return profiles[0], nil
-	default:
-		return nil, fmt.Errorf("several profiles are configured; choose one with --profile (%s)", profileNameList(profiles))
-	}
+	return profile.Resolve(profiles, name, haveLocation)
 }
 
-func profileNameList(profiles []*cfg.Config) string {
-	if len(profiles) == 0 {
-		return "none"
-	}
-	names := make([]string, 0, len(profiles))
-	for _, p := range profiles {
-		names = append(names, fmt.Sprintf("%q", p.Name))
-	}
-	return strings.Join(names, ", ")
-}
+func profileNameList(profiles []*cfg.Config) string { return profile.NameList(profiles) }
 
 // ValidateLaunch checks the command line against the loaded profiles before
 // the TUI takes the terminal, so a mistyped profile is a one-line error on
 // stderr rather than a modal over a screen the user did not ask for.
 func (c *Controller) ValidateLaunch() error {
+	if c.themeErr != nil {
+		return fmt.Errorf("--theme / S3DUCK_THEME: %w", c.themeErr)
+	}
 	if c.launch.Profile == "" && c.launch.Location == nil {
 		return nil
 	}

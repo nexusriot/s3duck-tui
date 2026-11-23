@@ -232,7 +232,12 @@ func TestDownloadCancelThenResume(t *testing.T) {
 	s.put("big.bin", body)
 	h := newHome(t)
 	p := h.profile(s.name, "")
-	p.MaxBytesPerSec = 8 << 20
+	// 4 MiB/s: about ten seconds for the whole object, so the cancel lands
+	// mid-transfer even though each key press waits out a second of a
+	// progress screen that never settles (at 8 MiB/s it once landed after
+	// the last byte, and the download rightly finished); the resumed tail
+	// still fits well inside waitTimeout.
+	p.MaxBytesPerSec = 4 << 20
 	h.writeProfiles(p)
 
 	u := startTUIWith(t, h, noClipboard)

@@ -36,7 +36,7 @@ func writeConfig(t *testing.T, body string) string {
 
 func TestRunVersionAndHelp(t *testing.T) {
 	code, out, _ := capture(t, "--version")
-	if code != 0 || !strings.Contains(out, "0.14.0") {
+	if code != 0 || !strings.Contains(out, "0.15.0") {
 		t.Errorf("--version: %d %q", code, out)
 	}
 	code, out, _ = capture(t, "-h")

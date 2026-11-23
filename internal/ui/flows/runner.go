@@ -219,7 +219,13 @@ func (r *Runner) finished(d ops.Descriptor) {
 func SummaryText(d ops.Descriptor, res ops.Result) string {
 	var b strings.Builder
 	head := titleCase(string(d.Kind))
-	if res.Canceled {
+	// A cancel that lands after the last unit finished stopped nothing: the
+	// files are all in place, and "canceled" would send the user looking for
+	// a partial that is not there (or deleting a complete one).
+	allDone := d.TotalItems > 0 && res.Failed() == 0 && res.Done+res.Skipped >= d.TotalItems
+	if res.Canceled && allDone {
+		fmt.Fprintf(&b, "%s complete — it had finished before the cancel took effect.\n\n", head)
+	} else if res.Canceled {
 		fmt.Fprintf(&b, "%s canceled.\n\n", head)
 	} else if res.Failed() > 0 {
 		fmt.Fprintf(&b, "%s finished with errors.\n\n", head)

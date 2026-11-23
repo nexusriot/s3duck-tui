@@ -305,3 +305,34 @@ func TestStatusIsNotParsedAsTags(t *testing.T) {
 		t.Errorf("status rendered as:\n%s", got)
 	}
 }
+
+// A centred modal follows the space it is drawn in: inside it when the
+// terminal shrinks below the size asked for, back to that size when it grows.
+// It used to keep the size it opened at, and drew past the screen.
+func TestCenterModalFollowsItsSpace(t *testing.T) {
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer screen.Fini()
+
+	box := tview.NewBox()
+	m := centerModal(box, 40, 20)
+	for _, c := range []struct{ w, h, wantW, wantH int }{
+		{100, 50, 40, 20},
+		{30, 10, 30, 10},
+		{39, 50, 39, 20},
+		{100, 50, 40, 20},
+	} {
+		screen.SetSize(c.w, c.h)
+		m.SetRect(0, 0, c.w, c.h)
+		m.Draw(screen)
+		x, y, w, h := box.GetRect()
+		if w != c.wantW || h != c.wantH {
+			t.Errorf("in %d×%d: modal is %d×%d, want %d×%d", c.w, c.h, w, h, c.wantW, c.wantH)
+		}
+		if x < 0 || y < 0 || x+w > c.w || y+h > c.h {
+			t.Errorf("in %d×%d: modal at %d,%d %d×%d runs off the space", c.w, c.h, x, y, w, h)
+		}
+	}
+}

@@ -75,7 +75,12 @@ Features
 63. **Dual panes on different profiles** (`, o`) — point the other pane at any profile, opening the dual layout if needed; it lands where that profile was last browsing. Each pane is its own account: Tab switches which one every action, guard (read-only, safe delete) and the header use, the pane titles name their profile when the two differ, and each profile remembers its own location. Between panes on different profiles, Ctrl+Y copies and Ctrl+T moves by streaming the objects through this machine (a move deletes each source object only once its copy has landed; there is no undo for it), `=` compares each side through its own account, and a clipboard paste across accounts is refused rather than run against a same-named bucket
 64. **Download resume** — a download of 8 MiB or more that is cancelled, fails, or is interrupted by quitting keeps the bytes it has in a hidden partial file beside the target (`.name.<hash>.s3duck-part`, with a small `.s3duck-resume` record of the object and its version). The next download of the same object picks up where it stopped — a ranged GET pinned to that version with `If-Match`, so bytes of two versions are never mixed — and an object that changed meanwhile starts over. Every large download is pinned the same way, so one replaced mid-download fails instead of arriving as a mix. Partial files are left out of the local pane, uploads and sync
 65. **Export a listing** (`, e`; `x` in the search results and the usage browser) — the rows on screen, filter and sort applied, written as CSV or JSON into the download directory: bucket, key, type, size, modified time (RFC 3339, UTC), storage class, ETag, and for usage rows the object count. Keys with commas, quotes or newlines stay one CSV record; a CSV cell that a spreadsheet would run as a formula (`=`, `+`, `-`, `@`) is prefixed with `'` — the JSON is verbatim
-66. Linux (amd64/arm64/armv7/riscv64), FreeBSD and macOS / Windows builds (statically linkable)
+66. **QR codes for links** — every presigned link (Ctrl+W, the "Presign Link" button, an anonymous profile's plain URL) ends on a dialog with a **QR code** button, and the upload-link panel (`, p`) shows one on `q`: the link drawn in half blocks, black on white whatever the theme, for a phone camera — the way out of an SSH session that has no clipboard. A code too big for the terminal is refused with the size it needs rather than drawn cut off. `presign --qr` does the same on the command line
+67. **New object from `$EDITOR`** (`n`) — name a key (the box starts at the current folder), write it in your editor, and it is uploaded with a Content-Type derived from the name and the profile's encryption and checksum settings. It only ever creates: an existing key is refused before the editor opens and checked again before the upload, and a refusal after the editor ran keeps your text in a temp file the error names. An empty file creates nothing
+68. **Image preview** — `P` on a PNG, JPEG, GIF, WebP or BMP (by name, or by the Content-Type the server reports) draws the picture in the TUI in 24-bit half blocks, refitted as the window resizes. Where the terminal speaks a graphics protocol — **Kitty** (kitty, Ghostty, WezTerm, Konsole), **iTerm2** inline images or **Sixel** (foot, mlterm, Windows Terminal) — `f` shows it at full resolution with the TUI suspended. Detection is by what the terminal announces; `S3DUCK_IMAGE_PROTOCOL=kitty|iterm|sixel|none` overrides it (inside tmux, where graphics need passthrough, it defaults to none). Images are fetched whole, up to 32 MiB, and anything declaring over 50 megapixels is refused before it is decoded
+69. **Colour themes** — `default`, `terminal` (the terminal's own background), `light`, `solarized-dark` and `gruvbox`, picked with `--theme`, `S3DUCK_THEME` or `~/.config/s3duck-tui/theme.json`, which can also recolour any of the named colours. A theme is a palette applied where cells reach the terminal, so every screen, dialog and inline colour follows it (see *Themes*)
+70. **Headless commands** — `ls`, `cat`, `cp` (local ⇄ S3, stdin → S3 and S3 → S3, `-r`, `-n`), `rm` and `presign` run against a stored profile without the TUI, for scripts and cron: same credentials (SSO and assume-role included), throttle, write options and read-only guard; `rm` on a safe-delete profile needs `--permanent`. Progress goes to stderr, data to stdout, and the exit status is 0 / 1 / 2 / 130 (ok / failed / usage / interrupted). See *Command line*
+71. Linux (amd64/arm64/armv7/riscv64), FreeBSD and macOS / Windows builds (statically linkable)
 
 Screenshots
 -------------
@@ -157,14 +162,19 @@ update queue that never blocks. See [REFACTOR.md](REFACTOR.md).
 | Path | Responsibility |
 | --- | --- |
 | `cmd/s3duck-tui/main.go` | Thin entrypoint: parses the command line, prints `--help` / `--version`, validates the launch against the profiles (exit status 2 on a mistake), then runs the controller's tview loop. |
+| `internal/headless` | The subcommands (`ls`, `cat`, `cp`, `rm`, `presign`) that run without the TUI: argument parsing, the profile's guards, and the commands themselves over the model. Tested end to end against an in-memory S3 fake through the real SDK. No tview. |
+| `internal/profile` | `ModelConfig` (the single place a stored profile becomes a model connection) and `Resolve` (which profile `-p` names), shared by the TUI and the headless commands. |
+| `internal/qrterm` | QR codes as half-block text, for tview or a plain ANSI terminal. |
+| `internal/imgterm` | Image decoding (with a decompression-bomb cap), box-filter downscaling, half-block cells, and the Kitty / iTerm2 / Sixel encoders and their detection. No tview. |
 | `internal/cli` | The command line and the `s3://` URI form: argument parsing (flags before or after the location), `ParseS3URI` / `FormatS3URI`, notification modes, the usage text. No UI, no network. |
-| `internal/controller` | Application state and event handling. Owns the action table, modal flows (create/edit profile, create bucket/folder, download, upload, overwrite prompt, summary, delete confirmation), listing order, selection scoping per `bucket:path`, and goroutine→UI marshalling. Split by feature: `sync.go` (directory sync), `objectmeta.go`, `versions.go`, `duplicates.go`, `crossprofile.go`, `columns.go`, `edit.go`, `overwrite.go`, `previewfmt.go` (the preview's decoders and formatters), `difflocal.go` (object vs local file), `archive.go` (download as one archive), `marks.go` (mark by pattern / invert), `restores.go` (the Glacier restore tracker), `bucketconfig.go` (the bucket dashboard and tag editor), `export.go` (profile export), plus `keymap.go` (bindings as data), `listing.go` (streamed, cancellable listings), `opresult.go` (the failure ledger behind the delete, batch-rename and trash-restore reports; everything the runner drives reports through `ops.Result`), `localpane.go` (the local-filesystem pane), `usage.go` (the du browser), `preview.go` (preview + version diff), `match.go` (the text/glob/regex query used by the filter, the search and sync excludes), `guard.go` (read-only and profile identity), `trash.go`, `verify.go`, `notify.go`, `audit.go` and `options.go`. |
+| `internal/controller` | Application state and event handling. Owns the action table, modal flows (create/edit profile, create bucket/folder, download, upload, overwrite prompt, summary, delete confirmation), listing order, selection scoping per `bucket:path`, and goroutine→UI marshalling. Split by feature: `sync.go` (directory sync), `objectmeta.go`, `versions.go`, `duplicates.go`, `crossprofile.go`, `columns.go`, `edit.go`, `newobject.go` (new object in `$EDITOR`), `qrcode.go` (link dialog and QR overlay), `imagepreview.go`, `themes.go`, `overwrite.go`, `previewfmt.go` (the preview's decoders and formatters), `difflocal.go` (object vs local file), `archive.go` (download as one archive), `marks.go` (mark by pattern / invert), `restores.go` (the Glacier restore tracker), `bucketconfig.go` (the bucket dashboard and tag editor), `export.go` (profile export), plus `keymap.go` (bindings as data), `listing.go` (streamed, cancellable listings), `opresult.go` (the failure ledger behind the delete, batch-rename and trash-restore reports; everything the runner drives reports through `ops.Result`), `localpane.go` (the local-filesystem pane), `usage.go` (the du browser), `preview.go` (preview + version diff), `match.go` (the text/glob/regex query used by the filter, the search and sync excludes), `guard.go` (read-only and profile identity), `trash.go`, `verify.go`, `notify.go`, `audit.go` and `options.go`. |
 | `internal/session` | One browser pane: location (bucket, prefix, local dir), object map, selection sets per listing scope and filter, all behind one mutex, plus the back/forward history, which only the UI goroutine touches and so has no lock. The controller holds `panes [2]*session.Pane`; navigations, listings and transfers capture what they act on — the pane, or its bucket — on the UI goroutine, so a `Tab` cannot redirect them. No tview. |
 | `internal/ops` | Long-running operations (`Download`, `Upload`, `Copy` for copy and move, `Sync`, `Archive` for a download into one .tar.gz/.zip) as values implementing `Operation`. They depend only on narrow ports (`Fetcher`, `Pusher`, `Checker`, `FS` and `Gate` in `ports.go`, `Mover` in `copy.go`, `Opener` in `archive.go`; declared consumer-side; `Fetcher`, `Pusher`, `Checker`, `Mover` and `Opener` are satisfied by `*model.Model`, `FS` by `ops.OSFS` and `Gate` by `*jobs.Queue`; `Pusher` is `UploadTargets`, which sends exactly the list it is given) and on a `Reporter` they emit progress and questions through — so an overwrite prompt is a value, not a call into tview. Unit-tested against a fake store. No tview. |
 | `internal/jobs` | The background transfer queue: `Job`/`Queue`/`View`, the concurrency gate, the header's transfer badge and the completion notices. No tview. |
 | `internal/ui/shell` | Every overlay and every UI update made off the UI goroutine. `Push` returns a `*Layer` whose page name nobody else holds, so two flows cannot destroy each other's modal; `Do` appends to a pending list and returns, so it never blocks from any goroutine (`QueueUpdateDraw` waits on the event loop, and calling it *from* the event loop deadlocks). |
 | `internal/ui/flows` | The single `Runner` that drives any `ops.Operation`: confirmation, job registration, the Background/Cancel progress modal, the redraw throttle, and the summary with its Retry and Export buttons. Plus the pure rate/ETA and report-text helpers. |
 | `internal/ui/screens` | Self-contained overlay screens that own their own widgets — currently the transfers panel. |
+| `internal/ui/theme` | Colour themes: the built-in palettes, `theme.json`, and the `tcell.Screen` wrapper that remaps every cell's named colours on the way to the terminal. |
 | `internal/ui/widgets` | Pure tview construction. Builds the main flex layout (object list + details panel), modal helper, profile form, local-file browser, hotkeys / about pop-ups. Contains the version string. |
 | `internal/model` | S3 layer (`model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go` for per-profile write options and MIME derivation, `checksum.go` for integrity, `local.go` for the local pane's listings and upload expansion, `bucketconfig.go` for the dashboard's reads and their error classification). Wraps `s3.Client`, `s3manager.Downloader/Uploader`, custom endpoint resolver, a static-credentials provider (or, with `aws_profile`, the SDK's own resolution through `WithSharedConfigProfile`), and TLS skip-verify. Exposes high-level operations: `List` / `ListStream`, `ListBuckets`, `ListObjects` / `ListObjectsStream`, `DownloadTarget`, `SafeLocalPath`, `Upload` / `PrepareUpload` / `UploadTargets`, `CopyObject` / `CopyObjectSized`, `CopyKeys` / `MoveKeys`, `Conflicts` / `PlannedCopyKeys`, `CrossCopy`, `GetObjectContent` / `PutBytes` / `CurrentETag`, `OpenObject`, `HeadObject`, `PutObjectMeta`, `ObjectTags` / `PutObjectTags`, `SetStorageClass`, `RestoreObject`, `ListVersions`, `RestoreVersion`, `DeleteVersion`, `DownloadVersion`, `GetVersionContent`, `GetObjectHead`, `ObjectChecksum` / `VerifyLocalFile` / `LocalChecksum` / `RemoteChecksums`, `MimeForName` / `MimeForFile`, `WalkDir` / `LocalTargets`, `ResolveDownloadObjects`, `Delete`, `DeleteKey`, `DeleteBucket`, `UploadFile`, `WalkLocal` / `WalkLocalTree`, `ListRemoteEntries`, `EmptyBucket`, `CreateBucket`, `CreateFolder`, `MakeBucketPublic`, `BucketConfig` / `PutBucketTags`, `ListMultipartUploads` / `AbortMultipartUpload`, `PresignGetURL`, `GetBucketLocation`, `RefreshClient`, `NormalizePrefix` / `NormalizeTypedPrefix`. The calls that reach S3 take a `context.Context`, except `CreateBucket`, `DeleteBucket`, `CreateFolder`, `MakeBucketPublic`, `GetBucketLocation`, `RefreshClient`, `PresignGetURL` and the multipart-upload listing/abort. Taking one is not the same as being cancellable: some short controller flows still pass `context.Background()` (a single rename, metadata and storage-class rewrites, version actions, the editor's save, the overwrite pre-scans). Implements `progressReader` / `progressWriterAt` for live byte-count progress. |
 | `internal/utils` | Small helpers: path-split rune predicate (`SplitFunc`), random string (`RandStr`), clipboard write (`CopyToClipboard`). |
@@ -174,7 +184,7 @@ update queue that never blocks. See [REFACTOR.md](REFACTOR.md).
 ### Data flow
 
 1. **Startup** — `main` builds a `Controller`, which builds a `View` and loads `Params` from `internal/config`. The profile list is rendered first.
-2. **Open profile** — selecting a profile goes through `modelConfigFor` (the single place a stored profile becomes a connection: credentials, throughput cap, write options) and `model.NewModel`, which builds the AWS config — custom endpoint resolver, then either static credentials or the SDK's own resolution for the profile's `aws_profile`, plus a per-phase-timeout HTTP client with optional `InsecureSkipVerify`. If the profile remembers a location, it is reopened there.
+2. **Open profile** — selecting a profile goes through `profile.ModelConfig` (the single place a stored profile becomes a connection: credentials, throughput cap, write options) and `model.NewModel`, which builds the AWS config — custom endpoint resolver, then either static credentials or the SDK's own resolution for the profile's `aws_profile`, plus a per-phase-timeout HTTP client with optional `InsecureSkipVerify`. If the profile remembers a location, it is reopened there.
 3. **Browse** — selecting a bucket triggers `RefreshClient` (resolves bucket region via `GetBucketLocation`, rebuilds the client; on failure the old client stays). Subsequent navigation uses `ListStream(ctx, prefix, bucket, onPage)` with `Delimiter="/"`, rendering folders + files as pages arrive; `Esc` cancels and whatever arrived stays browsable. A pane pointed at a local directory reads it with `WalkDir` instead.
 4. **Transfer** — long-running operations (download / upload / copy / sync, and the delete / scan flows) run in goroutines with a `context.Context` that the cancel button on the progress or wait modal can cancel. Progress is reported through `shell.Do`, which never blocks whichever goroutine calls it; failures accumulate in an `ops.Result` (download, upload, copy/move, sync) or, for delete, batch rename and trash restore, an `opResult`, so the final report can export them and, where a retry makes sense, re-run exactly what failed.
 5. **Selection scope** — multi-select state is keyed by `bucket:path`, so selections survive navigation in and out of folders.
@@ -188,6 +198,8 @@ s3duck-tui [flags] [s3://bucket[/prefix/ | /key]]
   -p, --profile NAME   open this profile straight away
   -c, --config FILE    use FILE instead of ~/.config/s3duck-tui/config.json
       --notify MODE    auto | off | command | osc9 | osc777 (also S3DUCK_NOTIFY)
+      --theme NAME     default | terminal | light | solarized-dark | gruvbox
+                       (also S3DUCK_THEME; otherwise theme.json)
   -v, --version        print the version and exit
   -h, --help           print this help and exit
 ```
@@ -199,6 +211,50 @@ configured. A mistyped profile, a missing `--config` file or an unknown flag
 is reported on stderr with exit status 2 before the TUI starts. `--config`
 chooses a profile list only: `keys.json`, the activity log and the restore
 tracker stay where they always are.
+
+#### Headless commands
+
+```
+s3duck-tui ls      [-r] [s3://bucket[/prefix]]
+s3duck-tui cat     s3://bucket/key
+s3duck-tui cp      [-r] [-n] SRC DST
+s3duck-tui rm      [-r] [--permanent] s3://bucket/key
+s3duck-tui presign [--expires 1h] [--put] [--qr] s3://bucket/key
+
+  each also takes -p/--profile, -c/--config, -q/--quiet and -h/--help
+```
+
+The command comes first; its flags may come before or after the operands.
+The profile is chosen as for the TUI (`--profile`, or the only one there
+is), and everything it says applies: credentials, the throughput cap,
+Content-Type detection, encryption and checksums on writes, and the
+read-only flag, which refuses `cp` to S3, `rm` and `presign --put`.
+
+- `ls` without a location lists buckets; with one it lists that folder
+  (`PRE name/` for folders, then date, size and name), or the object itself
+  when the key is one; `-r` lists every key under the prefix. A location
+  that holds nothing fails (exit 1, `nothing at …`), so a script can test for
+  a key; an empty bucket or an empty folder does not.
+- `cat` writes an object to stdout (`cp s3://… -` does the same), and
+  `cp - s3://bucket/key` uploads stdin, of any length, to that key.
+- `cp` copies local → S3 (`-r` for a directory; symlinks are not followed,
+  and each one skipped is named on stderr),
+  S3 → local (`-r` for a prefix) and S3 → S3 (server-side, same profile). A
+  destination ending in `/`, or an existing directory, keeps the source's
+  name. Downloads go through a temp file renamed into place when complete, and
+  a key whose name would leave the target directory (`../x`) is refused.
+  Destinations are replaced unless `-n`. A failure in a recursive copy is
+  reported and the rest carry on; the exit status says it failed.
+- `rm` deletes one object, or with `-r` everything under a folder; never a
+  whole bucket. On a safe-delete profile it refuses without `--permanent`,
+  since the trash is the TUI's and nothing here moves into it.
+- `presign` prints a GET link (or, `--put`, an upload link), 1 hour by
+  default and at most `7d`; `--qr` also draws it as a QR code.
+
+Results go to stdout and progress lines to stderr (`-q` silences them). An
+S3 failure is reported by what it means (`s3://b/k: no such object`, `no such
+bucket`, `access denied`), not as the SDK's request-ID line.
+Exit status 0 is success, 1 a failure, 2 a usage mistake. Ctrl+C cancels.
 
 #### Notifications
 
@@ -405,6 +461,7 @@ keys for the same command, so each can be rebound or unbound on its own.
 | `metadata` | `m` | Metadata and tags |
 | `storage-class` | `c` | Storage class / Glacier restore |
 | `edit` | `e` | Edit in `$EDITOR` |
+| `new-object` | `n` | New object, written in `$EDITOR` |
 | `duplicates` | `D` | Find duplicates |
 | `sync` | `Ctrl+E` | Sync |
 | `compare-panes` | `=` | Compare the two panes |
@@ -437,6 +494,29 @@ keys for the same command, so each can be rebound or unbound on its own.
 | `deleted-objects` | leader `D` | Deleted objects under this folder (undelete) |
 | `other-pane-profile` | leader `o` | Open a profile in the other pane |
 | `export-listing` | leader `e` | Export this listing as CSV / JSON |
+
+#### Themes (`~/.config/s3duck-tui/theme.json`)
+
+`--theme NAME` or `S3DUCK_THEME` picks a built-in for the run and ignores the
+file. Otherwise the file, when there is one, names the base and adjusts it:
+
+```json
+{"theme":"gruvbox","colors":{"blue":"#3c6e71","gray":"silver"}}
+```
+
+The built-ins are `default` (the terminal's own palette — no change at all),
+`terminal` (as `default`, but the terminal's background shows through),
+`light`, `solarized-dark` and `gruvbox`. The app draws with the sixteen named
+colours, and a theme is a mapping from those names — `black`, `maroon`,
+`green`, `olive`, `navy`, `purple`, `teal`, `silver`, `gray`, `red`, `lime`,
+`yellow`, `blue`, `fuchsia`, `aqua`, `white`, plus `darkred` — to `#rrggbb`,
+another colour name, or `default`. What each name is used for: `black` is the
+background, `white` the text, `gray` muted text, `blue` the selection and
+dialog background (with `white` text on it), `lime` the success dialog, `red`
+errors (text and dialog), `aqua` the profile name in the header and `green`
+labels. Colours drawn as RGB (pictures, QR codes) are not names and are never
+changed. Anything in the file that cannot be used is reported at startup and
+the rest still applies; an unknown `--theme` is a usage error (exit status 2).
 
 #### Activity log
 
@@ -500,6 +580,7 @@ on a short one; `Esc`, `Enter`, `Tab`, `q` or `Ctrl+H` closes it.
 | = | Compare the two panes (dual-pane, read-only; each through its own profile) |
 | D | Find duplicates under this prefix (size + ETag); Enter reveals, d deletes a copy |
 | e | Edit the highlighted object in `$EDITOR` (small text objects) |
+| n | New object: name a key, write it in `$EDITOR`, upload it (never replaces) |
 | > | Copy marked objects/folders to a bucket in another profile (streams cross-endpoint) |
 | Ctrl+G | Bucket / folder size summary |
 | Space | Toggle selection on item |
@@ -514,11 +595,11 @@ on a short one; `Esc`, `Enter`, `Tab`, `q` or `Ctrl+H` closes it.
 | v | Version history — restore / download / permanently delete a version; with several marked, purge their versions |
 | m | Edit object metadata and tags (with several marked, or a folder: a bulk edit of all of them) |
 | c | Change storage class, or request a Glacier restore (bulk, like `m`) |
-| Ctrl+W | Copy presigned (time-limited) share link to clipboard (an anonymous profile copies the plain URL) |
+| Ctrl+W | Copy presigned (time-limited) share link to clipboard (an anonymous profile copies the plain URL); the result offers it as a QR code |
 | g | Go to a path or `s3://bucket/key` (starts with the current location) |
 | Del / Delete | Delete marked objects, or the highlighted one (recursive for prefixes; into the trash on safe-delete profiles) |
 | l | Point the other pane at a local directory (`Ctrl+Y` uploads from it) |
-| P | Preview the highlighted object (ranged GET; gzip/zstd decoded, JSON indented, CSV/TSV as columns, tar listed, hexdump for binaries; `r` toggles raw) |
+| P | Preview the highlighted object (ranged GET; gzip/zstd decoded, JSON indented, CSV/TSV as columns, tar listed, hexdump for binaries; `r` toggles raw). Images are drawn; `f` shows one at full resolution where the terminal has a graphics protocol |
 | G | Usage browser — drill down by size, with a storage-class breakdown; `x` exports a level |
 | V | Verify the local copy against the object's checksum |
 | R | Restore the marked items from the trash (safe-delete profiles) |
@@ -588,7 +669,10 @@ What a request looks like on the wire is unit-tested too, against an
 unsigned `HEAD` rather than `GetBucketLocation`, a presigned upload link signs
 the host and nothing else, the versioning switch sends the status it says, and
 a finished Glacier restore posts its notification through the real check
-round.
+round. The headless commands run end to end through the real SDK against an
+in-memory S3 fake (`internal/headless/fakes3_test.go`): listings, every `cp`
+direction with `-r` and `-n`, a key that would escape the download directory,
+the read-only and safe-delete guards, and presigned links with their QR code.
 
 Behaviour that can only be observed against a real server lives in a tag-gated
 integration suite, in two halves. `internal/model` covers the S3 calls
@@ -681,6 +765,15 @@ a dialog's answer decides what happens to data:
   object byte for byte; and a quit under a running download and upload that
   aborts the upload, keeps a resumable partial, and a restarted app that
   resumes it
+- the 0.15.0 round: `n` creating an object through a stand-in `$EDITOR` (and
+  refusing an existing key without running it, and creating nothing from an
+  empty file); the QR codes of a `Ctrl+W` link and an upload link, compared
+  line by line with the code of the link on screen, the upload one then used
+  for a real `PUT`; PNG previews in half blocks, and a `.png` that is not one
+  falling back to the text preview; `--theme` changing the colours drawn and
+  an unknown theme stopping the launch; every headless command against the
+  server (stdin upload included); and the preview, picture and QR overlays
+  shrinking with the terminal rather than drawing over it
 
 ```
 make e2e                  # everything in Docker: MinIO + a runner with Go and tmux

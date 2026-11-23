@@ -26,6 +26,7 @@ import (
 	"github.com/nexusriot/s3duck-tui/internal/ui/flows"
 	"github.com/nexusriot/s3duck-tui/internal/ui/screens"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
+	"github.com/nexusriot/s3duck-tui/internal/ui/theme"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
 	u "github.com/nexusriot/s3duck-tui/internal/utils"
 )
@@ -61,6 +62,12 @@ func (c *Controller) selectedCount() int { return c.pane().SelectedCount() }
 
 type Controller struct {
 	view *widgets.View
+	// theme is the palette the screen draws through (see themes.go);
+	// themeErr an unknown --theme / S3DUCK_THEME, reported by ValidateLaunch,
+	// and themeWarnings what theme.json asked for that could not be used.
+	theme         theme.Theme
+	themeErr      error
+	themeWarnings []string
 	// shell owns every overlay and every UI update made off the UI
 	// goroutine. See internal/ui/shell: Do is safe from anywhere, so no caller
 	// has to know which goroutine it is on.
@@ -223,6 +230,7 @@ func NewController(opts cli.Options) *Controller {
 	})
 	c.transfers = screens.NewTransfers(c.shell, c.queue, c.pushModal)
 	c.keys = loadKeymap(KeysPath(params.HomeDir))
+	c.theme, c.themeWarnings, c.themeErr = theme.Resolve(opts.Theme, theme.Path(params.HomeDir))
 	c.auditPath = AuditPath(params.HomeDir)
 	c.restores = loadRestoreTracker(RestoresPath(params.HomeDir))
 	c.wireFilter(v.PaneFilter(0))
@@ -2786,6 +2794,7 @@ func (c *Controller) actionTable() map[actionID]func() {
 		actMeta:           c.EditObjectMeta,
 		actStorageClass:   c.ChangeStorageClass,
 		actEdit:           c.EditObject,
+		actNewObject:      c.NewObject,
 		actDuplicates:     c.FindDuplicates,
 		actSync:           c.Sync,
 		actCompare:        c.ComparePanes,
@@ -3088,7 +3097,11 @@ func (c *Controller) Run() error {
 		errMsg.SetDoneFunc(func(int, string) { cfgLay.Close() })
 		cfgLay = c.pushModal(errMsg, 8, 3)
 	}
+	c.reportThemeWarnings()
 	c.startLaunch()
+	if err := c.applyTheme(); err != nil {
+		return err
+	}
 	return c.view.App.Run()
 }
 
@@ -3596,11 +3609,8 @@ func (c *Controller) PresignLink(key string) {
 				c.error("Link failed", err)
 				return
 			}
-			if err := u.CopyToClipboard(link); err != nil {
-				c.error("Clipboard unavailable", fmt.Errorf("%v\n\n%s", err, link))
-				return
-			}
-			c.success("Public object URL copied (anonymous profile: unsigned, no expiry):\n" + link)
+			c.showLink("Public object URL copied (anonymous profile: unsigned, no expiry):\n"+link,
+				"Public URL — "+*obj.Key, link)
 		}()
 		return
 	}
@@ -3635,11 +3645,8 @@ func (c *Controller) PresignLink(key string) {
 					c.error("Presign failed", err)
 					return
 				}
-				if err := u.CopyToClipboard(link); err != nil {
-					c.error("Clipboard unavailable", fmt.Errorf("%v\n\n%s", err, link))
-					return
-				}
-				c.success("Presigned link copied to clipboard")
+				c.showLink("Presigned link copied to clipboard",
+					"Presigned link ("+buttonLabel+") — "+*obj.Key, link)
 			}()
 		})
 
@@ -4258,6 +4265,7 @@ func (c *Controller) paletteActions() []paletteAction {
 		{"Compare the two panes", c.ComparePanes},
 		{"Find duplicates (size + ETag)", c.FindDuplicates},
 		{"Edit in $EDITOR", c.EditObject},
+		{"New object in $EDITOR", c.NewObject},
 		{"Copy to another profile…", c.CopyToProfile},
 		{"Transfers", c.transfers.Show},
 		{"Preview (read-only)", c.Preview},

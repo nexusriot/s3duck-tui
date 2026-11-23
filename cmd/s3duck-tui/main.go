@@ -7,6 +7,7 @@ import (
 
 	"github.com/nexusriot/s3duck-tui/internal/cli"
 	"github.com/nexusriot/s3duck-tui/internal/controller"
+	"github.com/nexusriot/s3duck-tui/internal/headless"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
 )
 
@@ -18,13 +19,16 @@ func main() {
 // normally. 2 is a command-line mistake, 1 a failure while running.
 func run(args []string) int {
 	prog := filepath.Base(args[0])
+	if len(args) > 1 && headless.IsCommand(args[1]) {
+		return headless.Run(prog, args[1], args[2:], headless.StdEnv())
+	}
 	opts, err := cli.Parse(args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n\n%s", prog, err, cli.Usage(prog))
+		fmt.Fprintf(os.Stderr, "%s: %v\n\n%s\n%s", prog, err, cli.Usage(prog), headless.Usage(prog))
 		return 2
 	}
 	if opts.Help {
-		fmt.Print(cli.Usage(prog))
+		fmt.Print(cli.Usage(prog) + "\n" + headless.Usage(prog))
 		return 0
 	}
 	if opts.Version {
@@ -47,6 +51,10 @@ func run(args []string) int {
 			return 2
 		}
 		opts.Notify = mode
+	}
+
+	if opts.Theme == "" {
+		opts.Theme = os.Getenv("S3DUCK_THEME")
 	}
 
 	c := controller.NewController(opts)

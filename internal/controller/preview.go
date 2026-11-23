@@ -10,6 +10,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 
+	"github.com/nexusriot/s3duck-tui/internal/imgterm"
 	"github.com/nexusriot/s3duck-tui/internal/model"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 )
@@ -143,6 +144,18 @@ func (c *Controller) Preview() {
 	bucket := c.pane().Bucket()
 	mdl := c.model
 
+	// A picture is drawn, not dumped as hex; it needs the whole file.
+	if imgterm.IsImageName(key) {
+		c.previewImage(mdl, bucket, key, size)
+		return
+	}
+	c.previewText(mdl, bucket, key, size, true)
+}
+
+// previewText is the text / hexdump preview of key's head. sniffImage sends
+// an object whose Content-Type says it is a picture to the image preview;
+// the image preview's own fallback (a ".png" that is not one) clears it.
+func (c *Controller) previewText(mdl *model.Model, bucket *model.Object, key string, size *int64, sniffImage bool) {
 	// A compressed object gets a bigger window: its first decodable block can
 	// be larger than the plain-text window (see previewCompressedBytes).
 	window := int64(previewBytes)
@@ -159,6 +172,12 @@ func (c *Controller) Preview() {
 			if ctx.Err() == nil {
 				c.error("Preview failed", err)
 			}
+			return
+		}
+		// An image whose name did not say so ("thumb", "avatar.bin"):
+		// the server's Content-Type does.
+		if sniffImage && isImageObject(key, ctype) {
+			c.shell.Do(func() { c.previewImage(mdl, bucket, key, size) })
 			return
 		}
 		whole := size != nil && int64(len(data)) >= *size

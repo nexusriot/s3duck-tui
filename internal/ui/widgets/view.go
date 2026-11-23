@@ -10,7 +10,7 @@ import (
 	"github.com/rivo/tview"
 )
 
-const versionText = "S3Duck 🦆 TUI v.0.14.0"
+const versionText = "S3Duck 🦆 TUI v.0.15.0"
 
 // VersionText is the version line --version prints.
 func VersionText() string { return versionText }
@@ -74,6 +74,12 @@ func (v *View) ContentSize() (int, int) {
 	return w - 2, h - frameChromeRows
 }
 
+// Chrome is what the frame takes from the terminal around ContentSize: the
+// columns of the border and the rows of the header, filter and key lines.
+// A message asking the user to enlarge the window adds it back, so the size
+// it names is the terminal's, the only one the user can see or set.
+func Chrome() (cols, rows int) { return 2, frameChromeRows }
+
 // ModalClamped centers p like ModalEdit, but shrinks it to fit the terminal
 // instead of letting it run off the bottom. Anything scrollable stays reachable
 // by scrolling; anything else at least keeps its borders on screen.
@@ -84,14 +90,41 @@ func (v *View) ModalClamped(p tview.Primitive, width, height int) tview.Primitiv
 
 // centerModal centers p at a fixed size over whatever is behind it. It backs
 // the ModalEdit field, which is what the rest of the app calls.
+//
+// The size is a ceiling, re-applied at every draw against the space the page
+// actually has: a modal sized when it opened used to keep that size after the
+// terminal shrank, and a box larger than the screen was drawn over the header
+// and every border (a preview blanked the whole terminal, a QR code flooded
+// it). Clamped, it keeps its frame and grows back when the window does.
 func centerModal(p tview.Primitive, width, height int) tview.Primitive {
-	return tview.NewFlex().
+	column := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(nil, 0, 1, false).
-		AddItem(tview.NewFlex().SetDirection(tview.FlexRow).
-			AddItem(nil, 0, 1, false).
-			AddItem(p, height, 1, true).
-			AddItem(nil, 0, 1, false), width, 1, true).
+		AddItem(p, height, 1, true).
 		AddItem(nil, 0, 1, false)
+	outer := tview.NewFlex().
+		AddItem(nil, 0, 1, false).
+		AddItem(column, width, 1, true).
+		AddItem(nil, 0, 1, false)
+	return &centered{Flex: outer, column: column, p: p, width: width, height: height}
+}
+
+// centered is centerModal's layout: a Flex whose item sizes follow its own
+// rect at each draw.
+type centered struct {
+	*tview.Flex
+	column        *tview.Flex
+	p             tview.Primitive
+	width, height int
+}
+
+// Draw implements tview.Primitive.
+func (c *centered) Draw(screen tcell.Screen) {
+	_, _, w, h := c.GetRect()
+	if w > 0 && h > 0 {
+		c.Flex.ResizeItem(c.column, min(c.width, w), 1)
+		c.column.ResizeItem(c.p, min(c.height, h), 1)
+	}
+	c.Flex.Draw(screen)
 }
 
 // clampToContent shrinks a requested overlay size to what the terminal can

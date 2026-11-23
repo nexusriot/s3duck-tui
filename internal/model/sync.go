@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -215,6 +216,36 @@ func (m *Model) UploadFile(ctx context.Context, localPath, key string, bucket *O
 			return fmt.Errorf("upload failed for %s: %s - %s", localPath, apiErr.ErrorCode(), apiErr.ErrorMessage())
 		}
 		return fmt.Errorf("upload failed for %s: %w", localPath, err)
+	}
+	return nil
+}
+
+// streamPartSize is the part size for a body of unknown length: 16 MiB parts
+// reach 156 GiB within S3's 10 000-part limit (the 5 MiB default stops at
+// 48.8 GiB), at the cost of the uploader buffering a few parts in memory.
+const streamPartSize = 16 << 20
+
+// UploadReader uploads a body of unknown length — a pipe, stdin — to key.
+// The type comes from the key's name, as for any body that is not a local
+// file. It honours the throttle and the profile's write options like
+// UploadFile.
+func (m *Model) UploadReader(ctx context.Context, body io.Reader, key string, bucket *Object) error {
+	if bucket == nil || bucket.Key == nil {
+		return fmt.Errorf("bucket is nil")
+	}
+	uploader := newUploader(m.Client, -1)
+	uploader.PartSize = streamPartSize
+	in := &s3.PutObjectInput{
+		Bucket: aws.String(*bucket.Key),
+		Key:    aws.String(key),
+		Body:   &progressReader{r: body, total: -1, update: func(int64, int64) {}, limiter: m.Limiter, ctx: ctx},
+	}
+	m.writeOpts().applyPutForKey(in, key)
+	if err := uploadObject(ctx, m.Client, uploader, in); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("upload canceled for %s", key)
+		}
+		return err
 	}
 	return nil
 }

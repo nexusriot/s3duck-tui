@@ -400,6 +400,14 @@ func (u *tui) settle() {
 	}
 }
 
+// resize changes the terminal's size, as a user dragging the window does.
+func (u *tui) resize(cols, rows int) {
+	u.t.Helper()
+	u.tmux("set-option", "-g", "window-size", "manual")
+	u.tmux("resize-window", "-t", "e2e", "-x", fmt.Sprint(cols), "-y", fmt.Sprint(rows))
+	u.settle()
+}
+
 // waitFor blocks until the screen contains every one of wants.
 func (u *tui) waitFor(wants ...string) string {
 	u.t.Helper()
