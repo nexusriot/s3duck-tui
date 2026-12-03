@@ -28,6 +28,13 @@ DESIGN.md (*Custom commands*, *Two-way sync*, *AccessDenied explained*,
   `internal/syncer` so both front ends share it.
 - **Details panel lined up with the list** — its box now starts and ends on
   the list's rows instead of also spanning the header and filter lines.
+- **Profile form fits its dialog** — the create / edit profile dialog is now
+  as wide as its widest row; since the session-token field was added, every
+  input ran six cells past its right border.
+- **Key-hint line fits the terminal** — a line wider than the screen was
+  centred and lost both ends (on 160 columns it began at ",↑]" and ended at
+  "[Ctrl+Q]Q"). Hints are now dropped whole from the right to fit, always
+  keeping Hotkeys, which lists every key, and Quit; it is refitted on resize.
 
 Known limits of this round:
 

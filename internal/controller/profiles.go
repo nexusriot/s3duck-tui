@@ -94,7 +94,7 @@ func (c *Controller) CreateConfigEntry() {
 	})
 
 	cForm.SetInputCapture(escapeCloses(&lay))
-	lay = c.pushModal(cForm, 75, 23)
+	lay = c.pushModal(cForm, widgets.ProfileFormWidth, widgets.ProfileFormHeight)
 }
 
 func (c *Controller) EditConfigEntry() {
@@ -182,7 +182,7 @@ func (c *Controller) EditConfigEntry() {
 	})
 
 	cForm.SetInputCapture(escapeCloses(&lay))
-	lay = c.pushModal(cForm, 75, 23)
+	lay = c.pushModal(cForm, widgets.ProfileFormWidth, widgets.ProfileFormHeight)
 }
 
 func (c *Controller) CopyProfile() {

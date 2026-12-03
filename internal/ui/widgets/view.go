@@ -256,9 +256,14 @@ func NewView() *View {
 
 	app.SetBeforeDrawFunc(func(screen tcell.Screen) bool {
 		w, h := screen.Size()
-		v.screenW.Store(int32(w))
+		resized := v.screenW.Swap(int32(w)) != int32(w)
 		v.screenH.Store(int32(h))
 		v.screen.Store(screen)
+		if resized && v.chromeHelp != "" {
+			// The hotkey line is fitted to the width; refit it before
+			// this frame is drawn.
+			v.redrawChrome()
+		}
 		return false // carry on with the draw
 	})
 
@@ -347,8 +352,37 @@ func (v *View) redrawChrome() {
 		v.Frame.AddText(tview.Escape(v.chromeStatus), true, tview.AlignRight, tcell.ColorYellow)
 	}
 	if v.chromeHelp != "" {
-		v.Frame.AddText(v.chromeHelp, false, tview.AlignCenter, tcell.ColorWhite)
+		// The frame's border takes a column on each side.
+		help := fitHelp(v.chromeHelp, int(v.screenW.Load())-2)
+		v.Frame.AddText(help, false, tview.AlignCenter, tcell.ColorWhite)
 	}
+}
+
+// fitHelp shortens a hotkey line to width cells. A centred line wider than
+// the frame lost both ends, so on a 160-column terminal neither screen showed
+// its first hint ("[↓,↑]...") or the last ("[Ctrl+Q]Quit"). Hints are
+// dropped whole from the right instead, always keeping the last two — the
+// Hotkeys entry that lists every key, and Quit. width <= 0 (before the first
+// draw) leaves the line alone.
+func fitHelp(help string, width int) string {
+	if width <= 0 || tview.TaggedStringWidth(help) <= width {
+		return help
+	}
+	// Each hint starts with the bold tag; split there, keeping the tag.
+	const mark = "[::b]"
+	parts := strings.Split(help, " "+mark)
+	for i := 1; i < len(parts); i++ {
+		parts[i] = mark + parts[i]
+	}
+	const keep = 2
+	for len(parts) > keep+1 {
+		if tview.TaggedStringWidth(strings.Join(parts, " ")) <= width {
+			break
+		}
+		cut := len(parts) - keep - 1
+		parts = append(parts[:cut], parts[cut+1:]...)
+	}
+	return strings.Join(parts, " ")
 }
 
 // SetHeaderVersionText is kept for the initial layout, which adds the version
@@ -374,19 +408,30 @@ func (v *View) NewConfirm() *tview.Modal {
 	return tview.NewModal().AddButtons([]string{ConfirmOK, ConfirmCancel})
 }
 
+// The create / edit profile form's size, for the overlay that holds it. The
+// width is the widest row ("Session token (optional)", a space, the 52-cell
+// field) plus the border and the form's one-cell padding on each side: at
+// the 75 it used to be opened with, every field ran six cells past the
+// dialog's right border.
+const (
+	profileFieldWidth = 52
+	ProfileFormWidth  = len("Session token (optional)") + 1 + profileFieldWidth + 4
+	ProfileFormHeight = 23
+)
+
 func (v *View) NewCreateProfileForm(header string) *tview.Form {
 	form := tview.NewForm()
 
 	form.SetTitle(header)
-	form.AddInputField("Name", "", 52, nil, nil)
-	form.AddInputField("Url", "", 52, nil, nil)
-	form.AddInputField("Region", "", 52, nil, nil)
-	form.AddInputField("Access key", "", 52, nil, nil)
-	form.AddPasswordField("Secret key", "", 52, '*', nil)
-	form.AddPasswordField("Session token (optional)", "", 52, '*', nil)
-	form.AddInputField("Download dir", "", 52, nil, nil)
+	form.AddInputField("Name", "", profileFieldWidth, nil, nil)
+	form.AddInputField("Url", "", profileFieldWidth, nil, nil)
+	form.AddInputField("Region", "", profileFieldWidth, nil, nil)
+	form.AddInputField("Access key", "", profileFieldWidth, nil, nil)
+	form.AddPasswordField("Secret key", "", profileFieldWidth, '*', nil)
+	form.AddPasswordField("Session token (optional)", "", profileFieldWidth, '*', nil)
+	form.AddInputField("Download dir", "", profileFieldWidth, nil, nil)
 	form.AddCheckbox("Disable ssl check", false, func(bool) {})
-	form.AddInputField("Max bytes/sec (0=unltd)", "", 52, nil, nil)
+	form.AddInputField("Max bytes/sec (0=unltd)", "", profileFieldWidth, nil, nil)
 	form.SetBorder(true)
 	return form
 }

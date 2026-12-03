@@ -386,3 +386,85 @@ func TestDetailsBoxLinesUpWithTheList(t *testing.T) {
 			listTop, listBottom, detailsTop, detailsBottom, strings.Join(rows, "\n"))
 	}
 }
+
+// The profile form opened at 75 columns while its widest row needed 77, so
+// every input field ran over the dialog's right border. Drawn at the size
+// the controller opens it with, the border has to survive on every row.
+func TestProfileFormFitsItsDialog(t *testing.T) {
+	w := ProfileFormWidth
+	form := NewView().NewCreateProfileForm("Create config entry")
+	form.AddButton("Save", nil).AddButton("Cancel", nil)
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatal(err)
+	}
+	screen.SetSize(w+10, ProfileFormHeight+4)
+	form.SetRect(0, 0, w, ProfileFormHeight)
+	form.Draw(screen)
+	for y := 1; y < ProfileFormHeight-1; y++ {
+		r, _, _, _ := screen.GetContent(w-1, y)
+		if r != '│' && r != '║' {
+			t.Errorf("width %d, row %d: right border is %q, a field ran over it", w, y, r)
+		}
+		if r, _, _, _ := screen.GetContent(w, y); r != ' ' {
+			t.Errorf("width %d, row %d: %q drawn past the dialog", w, y, r)
+		}
+	}
+}
+
+func TestFitHelp(t *testing.T) {
+	help := "[::b][↓,↑][::-]Down/Up [::b][Enter[][::-]Use [::b][Del[][::-]Delete " +
+		"[::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"
+	tests := []struct {
+		width int
+		want  string
+	}{
+		{0, help},   // before the first draw
+		{200, help}, // fits
+		{52, "[::b][↓,↑][::-]Down/Up [::b][Enter[][::-]Use [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"},
+		{51, "[::b][↓,↑][::-]Down/Up [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"},
+		// Narrower than even that: keep the first and the last two, and
+		// let the frame clip what it must.
+		{10, "[::b][↓,↑][::-]Down/Up [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"},
+	}
+	for _, tt := range tests {
+		if got := fitHelp(help, tt.width); got != tt.want {
+			t.Errorf("width %d:\n got %q\nwant %q", tt.width, got, tt.want)
+		}
+		if tt.width >= 41 && tview.TaggedStringWidth(fitHelp(help, tt.width)) > tt.width {
+			t.Errorf("width %d: result is wider than the line", tt.width)
+		}
+	}
+}
+
+// The hotkey line is centred, so one wider than the frame lost both ends: on
+// a 160-column terminal it began mid-hint (",↑]Down/Up") and ended mid-hint
+// ("[Ctrl+Q]Q"). It has to start and end on whole hints, at any width.
+func TestFooterKeepsWholeHints(t *testing.T) {
+	help := "[::b][↓,↑][::-]Down/Up"
+	for i := 0; i < 20; i++ {
+		help += fmt.Sprintf(" [::b][Ctrl+%c][::-]Action%d", 'A'+i, i)
+	}
+	help += " [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"
+	for _, w := range []int{80, 160, 400} {
+		v := NewView()
+		v.screenW.Store(int32(w))
+		v.SetFrameText(help)
+		screen := tcell.NewSimulationScreen("UTF-8")
+		if err := screen.Init(); err != nil {
+			t.Fatal(err)
+		}
+		screen.SetSize(w, 30)
+		v.Frame.SetRect(0, 0, w, 30)
+		v.Frame.Draw(screen)
+		var line strings.Builder
+		for x := 0; x < w; x++ {
+			r, _, _, _ := screen.GetContent(x, 28)
+			line.WriteRune(r)
+		}
+		got := strings.TrimSpace(line.String())
+		if !strings.HasPrefix(got, "[↓,↑]Down/Up") || !strings.HasSuffix(got, "[Ctrl+H]Hotkeys [Ctrl+Q]Quit") {
+			t.Errorf("width %d: footer %q", w, got)
+		}
+	}
+}
