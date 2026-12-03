@@ -55,8 +55,17 @@ type Sync struct {
 	// and simply never calls it.
 	Apply func(ctx context.Context, i int, onProgress func(written int64)) error
 
+	// After, when set, runs once the plan has been applied (or has failed or
+	// been cancelled), still inside the job, with the outcome. A two-way sync
+	// records what both sides now hold here. An error is reported as one
+	// more failure, labelled AfterLabel.
+	After func(ctx context.Context, res Result) error
+
 	Gate Gate
 }
+
+// AfterLabel labels a failed Sync.After in the failure report.
+const AfterLabel = "sync state"
 
 func (s *Sync) Describe() Descriptor {
 	total := s.TotalBytes
@@ -83,6 +92,15 @@ func (s *Sync) Run(ctx context.Context, rep Reporter) Result {
 	}
 
 	res := led.result()
+	if s.After != nil && started {
+		rep.Progress(Progress{Phase: "recording state", Items: res.Done, TotalItems: len(s.Units)})
+		// Not the job's context: a cancelled run still records what it
+		// knows (After decides what that is), and must be allowed to.
+		if err := s.After(context.WithoutCancel(ctx), res); err != nil {
+			led.fail(AfterLabel, err)
+			res = led.result()
+		}
+	}
 	rep.Log("Sync: %d ok, %d failed", res.Done, res.Failed())
 	return s.withRetry(res)
 }

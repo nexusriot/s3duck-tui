@@ -29,6 +29,10 @@ type SyncEntry struct {
 	// Two sums are only comparable when their algorithms match, hence the
 	// prefix.
 	Sum string
+	// ETag is a remote entry's ETag (quotes stripped); empty for a local
+	// file. Two-way sync uses it to tell whether an object changed since the
+	// last run — a new upload changes it even when size and time do not.
+	ETag string
 }
 
 // SumAlgo splits an "ALGO:VALUE" sum into its parts.
@@ -129,7 +133,7 @@ func (m *Model) ListRemoteEntries(ctx context.Context, prefix string, bucket *Ob
 		if rel == "" {
 			continue
 		}
-		e := SyncEntry{Rel: rel, Size: o.Size}
+		e := SyncEntry{Rel: rel, Size: o.Size, ETag: strings.Trim(aws.ToString(o.ETag), `"`)}
 		if o.LastModified != nil {
 			e.Mod = *o.LastModified
 		}

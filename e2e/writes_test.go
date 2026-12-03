@@ -298,7 +298,7 @@ func TestSyncUploadMirrorsAndSparesExcludesAndTrash(t *testing.T) {
 	u.press("Space")             // delete extraneous
 	u.press("Tab", "Tab")        // → checksum → exclude
 	u.typeText("node_modules")
-	u.press("Tab", "Enter") // Preview
+	u.press("Tab", "Tab", "Enter") // → on conflict (two-way) → Preview
 	u.waitFor("Sync plan", "index.html", "same.txt", "old.txt")
 	plan := u.screen()
 	for _, never := range []string{"remote.js", "local.js", "gone.txt"} {

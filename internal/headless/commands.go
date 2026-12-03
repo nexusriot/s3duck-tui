@@ -41,7 +41,8 @@ func (r *runner) ls(ctx context.Context) error {
 			return err
 		}
 		for _, b := range buckets {
-			fmt.Fprintf(r.env.Stdout, "%s  %s\n", stamp(b.LastModified), *b.Key)
+			r.emit(lsRecord{Bucket: *b.Key, Created: b.LastModified},
+				"%s  %s\n", stamp(b.LastModified), *b.Key)
 		}
 		return nil
 	case 1:
@@ -74,7 +75,7 @@ func (r *runner) ls(ctx context.Context) error {
 		return done(r.mdl.ListObjectsStream(ctx, u.Key, bucket, func(page []s3t.Object, _ int) bool {
 			for _, o := range page {
 				listed++
-				fmt.Fprintf(r.env.Stdout, "%s %10d %s\n", stamp(o.LastModified), o.Size, aws(o.Key))
+				r.emitObject(u.Bucket, o)
 			}
 			return true
 		}))
@@ -84,7 +85,9 @@ func (r *runner) ls(ctx context.Context) error {
 	if folder != "" && !strings.HasSuffix(folder, "/") {
 		// "s3://b/report.pdf" is the object; "s3://b/logs" is the folder.
 		if meta, err := r.mdl.HeadObject(ctx, bucket, folder); err == nil {
-			fmt.Fprintf(r.env.Stdout, "%s %10d %s\n", stamp(meta.LastModified), meta.Size, path.Base(folder))
+			r.emit(lsRecord{URI: cli.FormatS3URI(u.Bucket, folder), Key: folder, Name: path.Base(folder), Type: "object",
+				Size: &meta.Size, LastModified: meta.LastModified, ETag: meta.ETag, StorageClass: meta.StorageClass},
+				"%s %10d %s\n", stamp(meta.LastModified), meta.Size, path.Base(folder))
 			return nil
 		}
 		folder += "/"
@@ -96,14 +99,17 @@ func (r *runner) ls(ctx context.Context) error {
 			// listing's own display name is trimmed for the browser.
 			name := strings.TrimPrefix(aws(o.FullPath), folder)
 			if o.Ot == model.Folder {
-				fmt.Fprintf(r.env.Stdout, "%s %10s %s\n", strings.Repeat(" ", len(timeLayout)), "PRE", name)
+				r.emit(lsRecord{URI: cli.FormatS3URI(u.Bucket, aws(o.FullPath)), Key: aws(o.FullPath), Name: name, Type: "folder"},
+					"%s %10s %s\n", strings.Repeat(" ", len(timeLayout)), "PRE", name)
 				continue
 			}
 			var size int64
 			if o.Size != nil {
 				size = *o.Size
 			}
-			fmt.Fprintf(r.env.Stdout, "%s %10d %s\n", stamp(o.LastModified), size, name)
+			r.emit(lsRecord{URI: cli.FormatS3URI(u.Bucket, aws(o.FullPath)), Key: aws(o.FullPath), Name: name, Type: "object",
+				Size: &size, LastModified: o.LastModified, ETag: aws(o.Etag), StorageClass: aws(o.StorageClass)},
+				"%s %10d %s\n", stamp(o.LastModified), size, name)
 		}
 		return true
 	})

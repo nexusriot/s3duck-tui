@@ -28,6 +28,7 @@ import (
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 	"github.com/nexusriot/s3duck-tui/internal/ui/theme"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
+	"github.com/nexusriot/s3duck-tui/internal/usercmd"
 	u "github.com/nexusriot/s3duck-tui/internal/utils"
 )
 
@@ -65,7 +66,10 @@ type Controller struct {
 	// theme is the palette the screen draws through (see themes.go);
 	// themeErr an unknown --theme / S3DUCK_THEME, reported by ValidateLaunch,
 	// and themeWarnings what theme.json asked for that could not be used.
-	theme         theme.Theme
+	theme       theme.Theme
+	themeScreen *theme.Screen // nil until Run; the switcher swaps its palette
+	// commands are the user's own commands (commands.json, see commands.go).
+	commands      []usercmd.Command
 	themeErr      error
 	themeWarnings []string
 	// shell owns every overlay and every UI update made off the UI
@@ -230,6 +234,10 @@ func NewController(opts cli.Options) *Controller {
 	})
 	c.transfers = screens.NewTransfers(c.shell, c.queue, c.pushModal)
 	c.keys = loadKeymap(KeysPath(params.HomeDir))
+	var cmdWarnings []string
+	c.commands, cmdWarnings = usercmd.Load(usercmd.Path(params.HomeDir))
+	c.keys.warnings = append(c.keys.warnings, cmdWarnings...)
+	c.keys.bindCommands(c.commands)
 	c.theme, c.themeWarnings, c.themeErr = theme.Resolve(opts.Theme, theme.Path(params.HomeDir))
 	c.auditPath = AuditPath(params.HomeDir)
 	c.restores = loadRestoreTracker(RestoresPath(params.HomeDir))
@@ -2749,6 +2757,17 @@ func (c *Controller) wireListChanged(list *tview.List) {
 // generated from the pair. (The palette is a hand-written list:
 // paletteActions.)
 func (c *Controller) actionTable() map[actionID]func() {
+	t := c.builtinActions()
+	for i := range c.commands {
+		i := i
+		t[commandAction(i)] = func() { c.RunCommand(i) }
+	}
+	return t
+}
+
+// builtinActions is the app's own vocabulary; actionTable adds the user's
+// commands to it.
+func (c *Controller) builtinActions() map[actionID]func() {
 	return map[actionID]func(){
 		actUp:             c.Up,
 		actToggleSelect:   c.ToggleSelectCurrent,
@@ -2786,6 +2805,9 @@ func (c *Controller) actionTable() map[actionID]func() {
 		actDeleted:        c.ShowDeleted,
 		actOtherProfile:   c.OpenProfileInOtherPane,
 		actExport:         c.ExportListing,
+		actTheme:          c.ChooseTheme,
+		actCommands:       c.ShowCommands,
+		actSyncJobs:       c.SyncJobs,
 		actSummary:        c.ShowSummaryModal,
 		actUsage:          c.ShowUsage,
 		actPreview:        c.Preview,
@@ -3072,6 +3094,28 @@ func (c *Controller) fillDetails(key string) {
 	}
 }
 
+// startupWarningsTitle names the startup warning dialog after what the
+// warnings are about: keys.json, commands.json, or both. It said "Keymap"
+// for a broken commands.json too, which sent the user to the wrong file.
+func startupWarningsTitle(warnings []string) string {
+	keys, cmds := false, false
+	for _, w := range warnings {
+		if strings.HasPrefix(w, usercmd.FileName) || strings.Contains(w, string(filepath.Separator)+usercmd.FileName+":") {
+			cmds = true
+		} else {
+			keys = true
+		}
+	}
+	switch {
+	case keys && cmds:
+		return "Keymap and commands"
+	case cmds:
+		return "Commands (" + usercmd.FileName + ")"
+	default:
+		return "Keymap"
+	}
+}
+
 func (c *Controller) Run() error {
 	c.shell.Start()
 	c.Profiles()
@@ -3086,7 +3130,7 @@ func (c *Controller) Run() error {
 	// A missing/corrupt config no longer crashes startup; surface it as a
 	// modal over the (empty) profiles screen so the user can recover.
 	if len(c.keys.warnings) > 0 && c.params.LoadErr == nil {
-		msg := c.view.NewErrorMessageQ("Keymap", strings.Join(c.keys.warnings, "; "))
+		msg := c.view.NewErrorMessageQ(startupWarningsTitle(c.keys.warnings), strings.Join(c.keys.warnings, "; "))
 		var keymapLay *shell.Layer
 		msg.SetDoneFunc(func(int, string) { keymapLay.Close() })
 		keymapLay = c.pushModal(msg, 90, 10)
@@ -3102,7 +3146,11 @@ func (c *Controller) Run() error {
 	if err := c.applyTheme(); err != nil {
 		return err
 	}
-	return c.view.App.Run()
+	err := c.view.App.Run()
+	// Local copies fetched for user commands go with the app (after Run, so
+	// a Ctrl+C, which bypasses Stop, removes them too).
+	removeCommandTemps()
+	return err
 }
 
 // pushModal centres p over whatever is on screen and puts it on the overlay
@@ -3130,7 +3178,30 @@ func (c *Controller) pushRaw(p tview.Primitive) *shell.Layer {
 // worker call it the same way. (It used to be the other way round — a bare
 // call from the UI goroutine froze the app.)
 func (c *Controller) error(header string, err error) {
-	errMsg := c.view.NewErrorMessageQ(header, err.Error())
+	// A refusal or a credentials problem gets the explanation appended: the
+	// action that was refused, who was refused and where to look (see
+	// model.ExplainAuth). Who needs an STS call on AWS, so that half runs off
+	// this goroutine — error is called from the UI goroutine as often as not.
+	if p := model.ExplainAuth(err); p != nil {
+		mdl := c.model
+		go func() {
+			caller, anonymous := "", false
+			if mdl != nil {
+				anonymous = mdl.Cf.Anonymous
+				if p.Principal == "" && !anonymous {
+					caller, _ = mdl.CallerIdentity(context.Background())
+				}
+			}
+			c.showError(header, err.Error()+"\n\n"+p.Text(caller, anonymous))
+		}()
+		return
+	}
+	c.showError(header, err.Error())
+}
+
+// showError is the error toast itself.
+func (c *Controller) showError(header, text string) {
+	errMsg := c.view.NewErrorMessageQ(header, text)
 	errMsg.SetDoneFunc(func(int, string) { c.shell.CloseToast() })
 	c.shell.Toast(c.view.ModalEdit(errMsg, 8, 3))
 }
@@ -4246,8 +4317,24 @@ func filterActions(actions []paletteAction, query string) []paletteAction {
 	return out
 }
 
-// paletteActions is the registry of browser-screen actions the palette offers.
+// paletteActions is the registry of browser-screen actions the palette offers,
+// the user's commands last.
 func (c *Controller) paletteActions() []paletteAction {
+	out := c.builtinPaletteActions()
+	for i, cmd := range c.commands {
+		i := i
+		out = append(out, paletteAction{"Run: " + cmd.Name, func() { c.RunCommand(i) }})
+	}
+	if c.activeConfig != nil {
+		for _, j := range c.activeConfig.SyncJobs {
+			name := j.Name
+			out = append(out, paletteAction{"Sync job: " + name, func() { c.RunSyncJob(name) }})
+		}
+	}
+	return out
+}
+
+func (c *Controller) builtinPaletteActions() []paletteAction {
 	return []paletteAction{
 		{"Download", func() { c.Download() }},
 		{"Download as one archive (.tar.gz / .zip)", c.DownloadArchive},
@@ -4262,6 +4349,7 @@ func (c *Controller) paletteActions() []paletteAction {
 		{"Clipboard: paste", c.paste},
 		{"Undo last move/rename", c.Undo},
 		{"Sync (local ⇄ remote, or remote → remote)", c.Sync},
+		{"Saved sync jobs", c.SyncJobs},
 		{"Compare the two panes", c.ComparePanes},
 		{"Find duplicates (size + ETag)", c.FindDuplicates},
 		{"Edit in $EDITOR", c.EditObject},
@@ -4299,6 +4387,8 @@ func (c *Controller) paletteActions() []paletteAction {
 		{"Deleted objects (undelete)", c.ShowDeleted},
 		{"Open a profile in the other pane", c.OpenProfileInOtherPane},
 		{"Export this listing (CSV / JSON)", c.ExportListing},
+		{"Theme (preview and switch)", c.ChooseTheme},
+		{"Commands (commands.json)", c.ShowCommands},
 		{"Select all visible", c.SelectAllVisible},
 		{"Mark by pattern", func() { c.MarkByPattern(true) }},
 		{"Unmark by pattern", func() { c.MarkByPattern(false) }},

@@ -370,3 +370,27 @@ func TestSyncCancelMidRunIsNotAFailure(t *testing.T) {
 		t.Errorf("result = %+v; want cancelled, no failures, no partial retry", res)
 	}
 }
+
+func TestSyncAfterSeesTheOutcomeAndReportsItsError(t *testing.T) {
+	s, h := newSync(SyncUnit{Label: "a"}, SyncUnit{Label: "b"})
+	h.failFor["b"] = errors.New("boom")
+	var seen Result
+	s.After = func(ctx context.Context, res Result) error {
+		if ctx.Err() != nil {
+			t.Error("After got a cancelled context")
+		}
+		seen = res
+		return errors.New("disk full")
+	}
+	res := s.Run(context.Background(), &recorder{})
+	if seen.Done != 1 || seen.Failed() != 1 {
+		t.Errorf("After saw %+v", seen)
+	}
+	if res.Failed() != 2 || res.Failures[1].Label != AfterLabel {
+		t.Errorf("result %+v", res.Failures)
+	}
+	// The retry re-runs b only: the state entry has no unit.
+	if res.Retry == nil || len(res.Retry.(*Sync).Units) != 1 {
+		t.Errorf("retry %+v", res.Retry)
+	}
+}

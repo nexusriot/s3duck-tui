@@ -5,7 +5,45 @@ Known constraints live in [DESIGN.md](DESIGN.md); user-facing docs in [README.md
 
 ## Delivered in this round
 
-**Links, pictures, colours and scripts** — 0.15.0, 2026-11-23; design notes in
+**Your commands, both ways, and why** — 0.16.0, 2026-12-04; design notes in
+DESIGN.md (*Custom commands*, *Two-way sync*, *AccessDenied explained*,
+*Log preview*, *Headless inspection*, *Themes*, *Sync engine and saved jobs*)
+
+- **Custom commands** (`commands.json`) — "open with" for objects: shell
+  templates with quoted placeholders (`{uri}`, `{url}`, `{local}`, plurals),
+  terminal / background / output modes, keys, leader keys, palette entries
+  and `, !`; credentials only when a command asks.
+- **Headless `mv`, `stat`, `du`, `find`** and `--json` on `ls` / `find` /
+  `stat` / `du`; the matcher moved to `internal/match` so both sides share it.
+- **Two-way sync** — *local ⇄ remote* with a per-pair base snapshot, deletion
+  propagation and a conflict policy (leave, newer, local, remote).
+- **AccessDenied explainer** — the IAM action, the caller (STS), the resource
+  and the likely cause, in the TUI's error and the headless one-liner.
+- **Log preview** — S3 access, ALB, CloudFront, CloudTrail and combined logs
+  as columns with a status tally.
+- **In-app theme switcher** (`, T`) — live preview, keep for the run or save.
+- **Saved sync jobs + headless `sync`** — *Save job…* on the sync form, `, j`
+  and palette entries to re-run, `sync --job NAME` / `sync SRC DST`
+  (two-way included) on the command line; the engine moved to
+  `internal/syncer` so both front ends share it.
+- **Details panel lined up with the list** — its box now starts and ends on
+  the list's rows instead of also spanning the header and filter lines.
+
+Known limits of this round:
+
+- Two-way sync is local ⇄ remote only (not remote ⇄ remote), detects remote
+  changes by ETag and local ones by size + mtime, and a rename is a delete
+  plus a create. Its record lives on this machine, so two machines syncing
+  the same prefix each see the other's changes as remote edits, which is
+  right, but a lost state file makes the next run a first run.
+- The explainer can only name what AWS's message says; most S3 403s carry no
+  reason, so the cause list is the usual suspects, not a diagnosis.
+- `{local}` downloads each target whole before the command starts.
+- Running a job for a bucket other than the one on screen re-points the
+  shared client at that bucket's region (see *`RefreshClient` mutates the
+  shared model* under Hardening). Headless `sync` has no `--json` report.
+
+**The previous round: links, pictures, colours and scripts** — 0.15.0, 2026-11-23; design notes in
 DESIGN.md (*QR codes*, *New object from $EDITOR*, *Image preview*, *Themes*,
 *Headless commands*), limitations in its table
 
@@ -24,13 +62,11 @@ DESIGN.md (*QR codes*, *New object from $EDITOR*, *Image preview*, *Themes*,
 Known limits of this round:
 
 - Headless `cp` between buckets is server-side and so stays inside one
-  profile (no cross-profile copy), and there is no headless
-  `sync` yet — see *Saved sync jobs*. Recursive copies run one object at a
+  profile (no cross-profile copy). Recursive copies run one object at a
   time; `transfer_workers` is not used.
 - The full-resolution image view assumes a 10×20-pixel cell where the terminal
   does not report its size (Kitty and iTerm2 scale by cells and are not
   affected; Sixel is). An animated GIF shows its first frame.
-- A theme is chosen at startup; there is no in-app switcher.
 
 **The previous round: two accounts, resume, export** — 0.14.0, 2026-11-01; design notes in
 DESIGN.md (*Panes on different profiles*, *Resume*, *Export a listing*)
@@ -180,11 +216,6 @@ for each are in DESIGN.md, and the new limitations they carry are in its table.
 - **Search filters** `[M]` — extend recursive search beyond the name query with
   size/date predicates (`>100M`, `<2025-01-01`). The query syntax (text / glob /
   `re:`) is in place; this is the predicate half.
-- **Saved sync jobs** `[S]` — persist local dir + direction + destination + the
-  exclude list per profile (the `Bookmarks` pattern), re-run from the palette
-  and from the command line (`s3duck-tui sync --job NAME`, next to the other
-  headless commands). Needs the scan / plan / apply in `controller/sync.go`
-  lifted out of the controller first, the way `ops` took the transfers.
 - **Preview a zip's directory** `[S]` — a zip's directory is at its end, so
   the head-only preview cannot list one; a second ranged GET of the last 64 KiB
   (the end-of-central-directory record, then the directory) can.

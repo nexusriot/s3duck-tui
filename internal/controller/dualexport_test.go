@@ -16,6 +16,7 @@ import (
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/model"
 	"github.com/nexusriot/s3duck-tui/internal/session"
+	"github.com/nexusriot/s3duck-tui/internal/syncer"
 )
 
 func TestEncodeRowsCSVAndJSON(t *testing.T) {
@@ -281,11 +282,10 @@ func TestCompareReadsEachSideThroughItsOwnClient(t *testing.T) {
 	lm, _ := model.NewModel(model.NewConfig(left.URL, &region, "k", "s", "", true, 0))
 	rm, _ := model.NewModel(model.NewConfig(right.URL, &region, "k", "s", "", true, 0))
 
-	c := &Controller{}
-	spec := syncSpec{dir: syncRemote,
-		srcBucket: model.BucketObject("b"), srcPrefix: "d/",
-		dstBucket: model.BucketObject("b"), dstPrefix: "d/", dstModel: rm}
-	src, dst, err := c.collectSides(context.Background(), lm, spec)
+	spec := syncer.Spec{Dir: syncer.Remote,
+		SrcBucket: model.BucketObject("b"), SrcPrefix: "d/",
+		DstBucket: model.BucketObject("b"), DstPrefix: "d/", DstModel: rm}
+	src, dst, err := syncer.Collect(context.Background(), lm, spec)
 	if err != nil {
 		t.Fatal(err)
 	}

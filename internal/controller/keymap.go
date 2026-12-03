@@ -87,6 +87,9 @@ const (
 	actDeleted        actionID = "deleted-objects"
 	actOtherProfile   actionID = "other-pane-profile"
 	actExport         actionID = "export-listing"
+	actTheme          actionID = "theme"
+	actCommands       actionID = "commands"
+	actSyncJobs       actionID = "sync-jobs"
 )
 
 // defaultBinding pairs an action with its out-of-the-box chord and the
@@ -178,6 +181,9 @@ func defaultBindings() []defaultBinding {
 		{actDeleted, "D", true, "deleted objects (undelete)"},
 		{actOtherProfile, "o", true, "open a profile in the other pane"},
 		{actExport, "e", true, "export this listing (CSV / JSON)"},
+		{actTheme, "T", true, "theme (preview and switch)"},
+		{actCommands, "!", true, "your commands (commands.json)"},
+		{actSyncJobs, "j", true, "saved sync jobs"},
 	}
 }
 

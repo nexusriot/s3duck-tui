@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/gdamore/tcell/v2"
 )
@@ -293,9 +294,14 @@ func Resolve(explicit, path string) (Theme, []string, error) {
 // tview draws with SetContent and reads cells back with GetContent; the
 // read-back hands out the remapped style, which the next SetContent leaves
 // as it is (see Theme.remap).
+//
+// The theme can be replaced while the app runs (SetTheme): the in-app
+// switcher previews each palette as the cursor moves. The pointer is atomic
+// because tview draws on its own goroutine's schedule, not necessarily the
+// one that switched.
 type Screen struct {
 	tcell.Screen
-	theme Theme
+	theme atomic.Pointer[Theme]
 }
 
 // Wrap returns s drawing through t. An identity theme returns s itself.
@@ -303,29 +309,130 @@ func Wrap(s tcell.Screen, t Theme) tcell.Screen {
 	if t.IsIdentity() {
 		return s
 	}
-	return &Screen{Screen: s, theme: t}
+	return NewScreen(s, t)
+}
+
+// NewScreen always wraps s, even for an identity theme, so the theme can be
+// switched later with SetTheme.
+func NewScreen(s tcell.Screen, t Theme) *Screen {
+	sc := &Screen{Screen: s}
+	sc.SetTheme(t)
+	return sc
+}
+
+// SetTheme replaces the palette. The next full draw uses it everywhere; a
+// caller wanting it at once redraws (tview's Draw clears and repaints).
+func (s *Screen) SetTheme(t Theme) {
+	s.theme.Store(&t)
+}
+
+// Theme is the palette currently drawn through.
+func (s *Screen) Theme() Theme {
+	if t := s.theme.Load(); t != nil {
+		return *t
+	}
+	return Theme{}
+}
+
+func (s *Screen) style(st tcell.Style) tcell.Style {
+	if t := s.theme.Load(); t != nil {
+		return t.Style(st)
+	}
+	return st
 }
 
 // SetContent implements tcell.Screen.
 func (s *Screen) SetContent(x, y int, mainc rune, combc []rune, style tcell.Style) {
-	s.Screen.SetContent(x, y, mainc, combc, s.theme.Style(style))
+	s.Screen.SetContent(x, y, mainc, combc, s.style(style))
 }
 
 // Fill implements tcell.Screen.
 func (s *Screen) Fill(r rune, style tcell.Style) {
-	s.Screen.Fill(r, s.theme.Style(style))
+	s.Screen.Fill(r, s.style(style))
 }
 
 // SetStyle implements tcell.Screen: the style Clear paints with.
 func (s *Screen) SetStyle(style tcell.Style) {
-	s.Screen.SetStyle(s.theme.Style(style))
+	s.Screen.SetStyle(s.style(style))
 }
 
 // Clear implements tcell.Screen. tcell's own Clear fills with the screen's
 // style, which is the default style until SetStyle is called — and with a
 // theme that changes the background, the default background shows through
 // every cell nothing has drawn on yet. Clearing with the themed background
-// instead keeps the frame one colour.
+// instead keeps the frame one colour. The identity theme keeps tcell's own
+// Clear, so the default look is exactly what it was without a wrapper.
 func (s *Screen) Clear() {
-	s.Screen.Fill(' ', s.theme.Style(tcell.StyleDefault.Background(tcell.ColorBlack)))
+	if t := s.theme.Load(); t == nil || t.IsIdentity() {
+		s.Screen.Clear()
+		return
+	}
+	s.Screen.Fill(' ', s.style(tcell.StyleDefault.Background(tcell.ColorBlack)))
+}
+
+// Named resolves a built-in by name with the colour overrides of the theme
+// file at path laid over it — what the in-app switcher shows, and what the
+// next start shows once the choice is saved with SaveChoice. A missing or
+// unreadable file means no overrides.
+func Named(name, path string) (Theme, []string, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if !IsBuiltin(name) {
+		return Theme{}, nil, fmt.Errorf("unknown theme %q (one of: %s)", name, strings.Join(Builtins(), ", "))
+	}
+	var f file
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &f) // a broken file is reported at startup; here it adds nothing
+	}
+	t, w := build(name, f.Colors)
+	if len(f.Colors) > 0 {
+		t.Name = name + " + " + FileName
+	}
+	return t, w, nil
+}
+
+// SaveChoice records name as the base theme in the file at path, keeping its
+// colour overrides and any field this build does not know. The write goes to
+// a temporary file renamed into place, so a crash cannot leave half a file.
+func SaveChoice(name, path string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if !IsBuiltin(name) {
+		return fmt.Errorf("unknown theme %q", name)
+	}
+	doc := map[string]json.RawMessage{}
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("%s: %v (not overwritten)", path, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	raw, _ := json.Marshal(name)
+	doc["theme"] = raw
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".theme-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(append(out, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }

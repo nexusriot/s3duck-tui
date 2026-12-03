@@ -135,3 +135,77 @@ func TestScreenRemapsCells(t *testing.T) {
 		t.Error("identity theme should not wrap")
 	}
 }
+
+func TestSwitchableScreen(t *testing.T) {
+	sim := tcell.NewSimulationScreen("")
+	if err := sim.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer sim.Fini()
+	s := NewScreen(sim, Theme{})
+	blue := tcell.StyleDefault.Background(tcell.ColorBlue)
+	s.SetContent(0, 0, 'x', nil, blue)
+	if _, _, st, _ := sim.GetContent(0, 0); st != blue {
+		t.Fatalf("identity theme changed the style: %v", st)
+	}
+	g, _, _ := Resolve("gruvbox", "")
+	s.SetTheme(g)
+	s.SetContent(0, 0, 'x', nil, blue)
+	_, bg, _ := func() (tcell.Color, tcell.Color, tcell.AttrMask) {
+		_, _, st, _ := sim.GetContent(0, 0)
+		return st.Decompose()
+	}()
+	if bg != g.Color(tcell.ColorBlue) || bg == tcell.ColorBlue {
+		t.Fatalf("switched theme not applied: %v", bg)
+	}
+	if s.Theme().Name != "gruvbox" {
+		t.Errorf("Theme() = %q", s.Theme().Name)
+	}
+}
+
+func TestNamedKeepsFileOverrides(t *testing.T) {
+	p := writeTheme(t, `{"theme":"light","colors":{"blue":"#ff0000"}}`)
+	th, warns, err := Named("gruvbox", p)
+	if err != nil || len(warns) > 0 {
+		t.Fatalf("err %v warns %v", err, warns)
+	}
+	if th.Color(tcell.ColorBlue) != tcell.GetColor("#ff0000").TrueColor() {
+		t.Errorf("override lost: %v", th.Color(tcell.ColorBlue))
+	}
+	if th.Name != "gruvbox + "+FileName {
+		t.Errorf("name %q", th.Name)
+	}
+	if _, _, err := Named("nope", p); err == nil {
+		t.Error("unknown name accepted")
+	}
+}
+
+func TestSaveChoicePreservesTheRest(t *testing.T) {
+	p := writeTheme(t, `{"theme":"light","colors":{"blue":"#ff0000"},"future":1}`)
+	if err := SaveChoice("Gruvbox", p); err != nil {
+		t.Fatal(err)
+	}
+	th, warns, err := Resolve("", p)
+	if err != nil || len(warns) > 0 {
+		t.Fatalf("err %v warns %v", err, warns)
+	}
+	if th.Name != "gruvbox + "+FileName || th.Color(tcell.ColorBlue) != tcell.GetColor("#ff0000").TrueColor() {
+		t.Errorf("resolved %q blue %v", th.Name, th.Color(tcell.ColorBlue))
+	}
+	data, _ := os.ReadFile(p)
+	if !strings.Contains(string(data), `"future": 1`) {
+		t.Errorf("unknown field dropped: %s", data)
+	}
+	// A new file is created; a broken one is left alone.
+	fresh := filepath.Join(t.TempDir(), "sub", FileName)
+	if err := SaveChoice("light", fresh); err != nil {
+		t.Fatal(err)
+	}
+	broken := writeTheme(t, `{nope`)
+	if err := SaveChoice("light", broken); err == nil {
+		t.Error("broken file overwritten")
+	}
+	if err := SaveChoice("nope", fresh); err == nil {
+		t.Error("unknown theme saved")
+	}
+}

@@ -10,7 +10,7 @@ import (
 	"github.com/rivo/tview"
 )
 
-const versionText = "S3Duck 🦆 TUI v.0.15.0"
+const versionText = "S3Duck 🦆 TUI v.0.16.0"
 
 // VersionText is the version line --version prints.
 func VersionText() string { return versionText }
@@ -34,6 +34,9 @@ type View struct {
 	headers [2]*tview.TextView
 	cols    [2]*tview.Flex
 	main    *tview.Flex
+	// details is Details inside a column with the same one-row margins as a
+	// pane's header and filter lines, so its box lines up with the list's.
+	details *tview.Flex
 
 	// Terminal size as of the last draw. tview's Application exposes no size
 	// getter in this version, and overlays that can outgrow the terminal (the
@@ -163,6 +166,16 @@ func newPaneColumn() (*tview.List, *tview.InputField, *tview.TextView, *tview.Fl
 	return list, filter, header, col
 }
 
+// newDetailsColumn puts the details panel between blank lines the height of a
+// pane's header and filter lines, so its border starts and ends on the same
+// rows as the list's border beside it instead of spanning those lines too.
+func newDetailsColumn(details tview.Primitive) *tview.Flex {
+	return tview.NewFlex().SetDirection(tview.FlexRow).
+		AddItem(nil, 1, 0, false).
+		AddItem(details, 0, 1, false).
+		AddItem(nil, 1, 0, false)
+}
+
 // PaneList / PaneFilter / PaneHeader expose a specific pane's widgets to the
 // controller.
 func (v *View) PaneList(i int) *tview.List         { return v.lists[i] }
@@ -174,7 +187,7 @@ func (v *View) PaneHeader(i int) *tview.TextView   { return v.headers[i] }
 func (v *View) ShowSinglePane() {
 	v.main.Clear()
 	v.main.AddItem(v.cols[0], 0, 4, true)
-	v.main.AddItem(v.Details, 0, 3, false)
+	v.main.AddItem(v.details, 0, 3, false)
 	v.lists[0].SetBorderColor(tcell.ColorWhite)
 }
 
@@ -211,11 +224,12 @@ func NewView() *View {
 			app.Draw()
 		})
 	tv.SetBorder(true)
+	details := newDetailsColumn(tv)
 
 	// Start in single-pane layout: primary pane beside the details panel.
 	main := tview.NewFlex()
 	main.AddItem(col0, 0, 4, true)
-	main.AddItem(tv, 0, 3, false)
+	main.AddItem(details, 0, 3, false)
 
 	pages := tview.NewPages().
 		AddPage("main", main, true, true)
@@ -237,6 +251,7 @@ func NewView() *View {
 		headers:   [2]*tview.TextView{header0, header1},
 		cols:      [2]*tview.Flex{col0, col1},
 		main:      main,
+		details:   details,
 	}
 
 	app.SetBeforeDrawFunc(func(screen tcell.Screen) bool {
@@ -533,6 +548,9 @@ const (
 	FieldSyncChecksum = "Compare content by checksum (slower)"
 	// FieldSyncExclude filters both sides before the diff.
 	FieldSyncExclude = "Exclude (comma-separated globs)"
+	// FieldSyncConflicts settles a two-way sync's paths that changed on both
+	// sides.
+	FieldSyncConflicts = "On conflict (two-way)"
 )
 
 // NewSyncForm builds the sync dialog. The current bucket+prefix shown in the
@@ -540,7 +558,7 @@ const (
 // The local-directory and destination-bucket rows are both always present:
 // which one applies follows from the direction, and hiding rows on selection
 // would mean rebuilding the form mid-interaction. The caller owns the overlay, so the caller installs Esc.
-func (v *View) NewSyncForm(current, localDir string, directions, buckets []string, dstBucket, dstPrefix string) *tview.Form {
+func (v *View) NewSyncForm(current, localDir string, directions, buckets []string, dstBucket, dstPrefix string, conflicts []string) *tview.Form {
 	initialBucket := 0
 	for i, b := range buckets {
 		if b == dstBucket {
@@ -558,6 +576,7 @@ func (v *View) NewSyncForm(current, localDir string, directions, buckets []strin
 	form.AddCheckbox(FieldSyncDelete, false, nil)
 	form.AddCheckbox(FieldSyncChecksum, false, nil)
 	form.AddInputField(FieldSyncExclude, "", 56, nil, nil)
+	form.AddDropDown(FieldSyncConflicts, conflicts, 0, nil)
 	form.SetBorder(true)
 	return form
 }

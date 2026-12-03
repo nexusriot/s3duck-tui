@@ -27,6 +27,21 @@ coverage.out
 # (".name.s3duck-<random>"), removed on every exit but a hard kill.
 .*.s3duck-*
 
+# Exports (a listing as CSV / JSON) are written through a hidden temp file,
+# ".<name>.<random>.tmp", renamed into place; a crash mid-write leaves it.
+.*.tmp
+
+# A profile list for development, run with `--config ./config.json` from the
+# root. It holds secret keys in plain text, and a save writes a temp file and,
+# over an unreadable one, a backup beside it.
+/config.json
+/config.json.bak*
+/config.json.*.tmp
+
+# Claude Code's per-user permission settings (may carry local secrets). The
+# rest of .claude/ is project configuration and stays trackable.
+.claude/settings.local.json
+
 # macOS writes these into any directory it browses, and this project ships
 # darwin builds.
 .DS_Store

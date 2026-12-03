@@ -23,10 +23,11 @@ import (
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/model"
 	"github.com/nexusriot/s3duck-tui/internal/profile"
+	"github.com/nexusriot/s3duck-tui/internal/syncer"
 )
 
 // Commands are the subcommand names, in the order the help lists them.
-var Commands = []string{"ls", "cat", "cp", "rm", "presign"}
+var Commands = []string{"ls", "cat", "cp", "mv", "rm", "presign", "stat", "du", "find", "sync"}
 
 // IsCommand reports whether word names a subcommand. A subcommand is always
 // the first argument; a location argument for the TUI is an s3:// URI, so the
@@ -76,21 +77,50 @@ type opts struct {
 	permanent       bool
 	expires         time.Duration
 	help            bool
-	args            []string
+	// json writes machine-readable output: one JSON object per line for the
+	// listings (ls, find), one document for stat and du.
+	json bool
+	// human prints sizes as 1.5 MiB rather than bytes (du).
+	human bool
+	// depth is how many folder levels du breaks the total down by.
+	depth int
+	// find's predicates; zero values do not filter.
+	name         string
+	larger       int64
+	smaller      int64
+	newer, older time.Time
+	hasLarger    bool
+	hasSmaller   bool
+	// sync's flags.
+	job       string
+	jobs      bool
+	del       bool
+	checksum  bool
+	twoWay    bool
+	dryRun    bool
+	exclude   []string
+	conflicts string
+	args      []string
 }
 
 // flagSpec says which flags a command takes; the common ones (profile,
 // config, quiet, help) every command does.
 type flagSpec struct {
 	recursive, noClobber, put, qr, expires, permanent bool
+	json, human, depth, find, sync                    bool
 }
 
 var specs = map[string]flagSpec{
-	"ls":      {recursive: true},
+	"ls":      {recursive: true, json: true},
 	"cat":     {},
 	"cp":      {recursive: true, noClobber: true},
+	"mv":      {recursive: true, noClobber: true},
 	"rm":      {recursive: true, permanent: true},
 	"presign": {put: true, qr: true, expires: true},
+	"stat":    {json: true},
+	"du":      {json: true, human: true, depth: true},
+	"find":    {json: true, find: true},
+	"sync":    {permanent: true, sync: true},
 }
 
 type usageErr struct{ msg string }
@@ -121,7 +151,7 @@ func parseExpiry(s string) (time.Duration, error) {
 // operands, as for the TUI's own flags; "--" ends them.
 func parse(cmd string, args []string) (opts, error) {
 	spec := specs[cmd]
-	o := opts{expires: time.Hour}
+	o := opts{expires: time.Hour, depth: 1}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -184,6 +214,53 @@ func parse(cmd string, args []string) (opts, error) {
 					err = usageErr{err.Error()}
 				}
 			}
+		case "json":
+			err = flag(spec.json, &o.json)
+		case "H", "human":
+			err = flag(spec.human, &o.human)
+		case "d", "depth":
+			if !spec.depth {
+				return o, usagef("%s does not take %s", cmd, a)
+			}
+			var v string
+			if v, err = takeValue(); err == nil {
+				if _, serr := fmt.Sscanf(v, "%d", &o.depth); serr != nil || o.depth < 0 || fmt.Sprint(o.depth) != v {
+					err = usagef("--depth %q: want a whole number, 0 or more", v)
+				}
+			}
+		case "name", "larger", "smaller", "newer", "older":
+			if !spec.find {
+				return o, usagef("%s does not take %s", cmd, a)
+			}
+			var v string
+			if v, err = takeValue(); err == nil {
+				err = o.setPredicate(name, v)
+			}
+		case "job", "exclude", "conflicts":
+			if !spec.sync {
+				return o, usagef("%s does not take %s", cmd, a)
+			}
+			var v string
+			if v, err = takeValue(); err == nil {
+				switch name {
+				case "job":
+					o.job = v
+				case "exclude":
+					o.exclude = append(o.exclude, syncer.ParseExcludes(v)...)
+				default:
+					o.conflicts = v
+				}
+			}
+		case "jobs":
+			err = flag(spec.sync, &o.jobs)
+		case "delete":
+			err = flag(spec.sync, &o.del)
+		case "checksum":
+			err = flag(spec.sync, &o.checksum)
+		case "two-way":
+			err = flag(spec.sync, &o.twoWay)
+		case "dry-run":
+			err = flag(spec.sync, &o.dryRun)
 		default:
 			return o, usagef("unknown flag %s", a)
 		}
@@ -234,6 +311,9 @@ type runner struct {
 	env       Env
 	prof      *cfg.Config
 	mdl       *model.Model
+	// home is the user's home directory, for "~" in saved jobs and the
+	// sync state directory.
+	home string
 	// region is the bucket the client was last pointed at, so a command
 	// touching one bucket resolves its region once.
 	region string
@@ -254,6 +334,16 @@ func (r *runner) run(ctx context.Context) error {
 		return r.rm(ctx)
 	case "presign":
 		return r.presign(ctx)
+	case "mv":
+		return r.mv(ctx)
+	case "stat":
+		return r.stat(ctx)
+	case "du":
+		return r.du(ctx)
+	case "find":
+		return r.find(ctx)
+	case "sync":
+		return r.sync(ctx)
 	}
 	return usagef("unknown command %q", r.cmd)
 }
@@ -271,6 +361,7 @@ func (r *runner) connect() error {
 	if params.LoadErr != nil {
 		return params.LoadErr
 	}
+	r.home = params.HomeDir
 	prof, err := profile.Resolve(params.Config, r.o.profile, true)
 	if err != nil {
 		return usageErr{err.Error()}
@@ -341,11 +432,20 @@ func Usage(prog string) string {
   %[1]s ls [-r] [s3://bucket[/prefix]]     list buckets, a folder, or (-r) every key
   %[1]s cat s3://bucket/key                write an object to stdout
   %[1]s cp [-r] [-n] SRC DST               copy: local → s3, s3 → local, s3 → s3
+  %[1]s mv [-r] [-n] SRC DST               move between s3:// locations (server-side)
   %[1]s rm [-r] s3://bucket/key            delete an object (or, -r, a folder)
   %[1]s presign [--expires 1h] [--put] [--qr] s3://bucket/key
                                            print a presigned GET (or PUT) link
-  Each takes -p/--profile, -c/--config and -q/--quiet; '%[1]s CMD --help'
-  says more.
+  %[1]s stat s3://bucket/key               an object's size, type, class, metadata, tags
+  %[1]s du [-H] [--depth N] s3://bucket[/prefix]
+                                           total size and objects, by folder
+  %[1]s find s3://bucket[/prefix] [--name P] [--larger S] [--smaller S]
+          [--newer T] [--older T]          keys matching every predicate given
+  %[1]s sync [--delete] [--two-way] [--dry-run] SRC DST
+                                           make DST match SRC (a directory or s3://)
+  %[1]s sync --job NAME | --jobs         run (or list) the sync jobs saved in the TUI
+  Each takes -p/--profile, -c/--config and -q/--quiet; ls, stat, du and find
+  take --json. '%[1]s CMD --help' says more.
 `, prog)
 }
 
@@ -366,6 +466,7 @@ as "PRE name/", objects as date, size and name. A key that is an object
 lists just that object.
 
   -r, --recursive      every key under the prefix, by full key
+      --json           one JSON object per line
 %s`, prog, common)
 	case "cat":
 		return fmt.Sprintf(`Usage: %s cat [flags] s3://bucket/key
@@ -401,6 +502,85 @@ that believed it was recoverable would be wrong.
   -r, --recursive      delete everything under the folder
       --permanent      delete for good on a safe-delete profile
 %s`, prog, common)
+	case "mv":
+		return fmt.Sprintf(`Usage: %s mv [flags] s3://SRC s3://DST
+
+Moves objects between s3:// locations of the open profile: a server-side
+copy, then a delete of exactly the sources that were copied. A destination
+ending in / keeps the source's name. Local files are not moved: use cp,
+then delete them yourself.
+
+  -r, --recursive      move a folder, keeping the tree
+  -n, --no-clobber     leave sources whose destination already exists
+%s`, prog, common)
+	case "stat":
+		return fmt.Sprintf(`Usage: %s stat [flags] s3://bucket/key
+
+Prints what the server holds about one object: size, ETag, modification
+time, content headers, storage class, encryption, restore status, user
+metadata and tags (when the profile may read them).
+
+      --json           one JSON document
+%s`, prog, common)
+	case "du":
+		return fmt.Sprintf(`Usage: %s du [flags] s3://bucket[/prefix]
+
+Totals the size and object count under a prefix, and breaks the total down
+by folder, like du. The last line is the total; a breakdown by storage
+class follows it when there is more than one class.
+
+  -d, --depth N        folder levels to break down by (default 1, 0 = total only)
+  -H, --human          sizes as 1.5 MiB rather than bytes
+      --json           one JSON document
+%s`, prog, common)
+	case "find":
+		return fmt.Sprintf(`Usage: %s find [flags] s3://bucket[/prefix]
+
+Lists every key under the prefix that matches all the predicates given, as
+'ls -r' does: date, size and key.
+
+      --name PATTERN   the key, or its base name, matches: text (substring),
+                       a glob (*.log) or re:regex — the browser's filter syntax
+      --larger SIZE    bigger than SIZE (bytes, or 10k, 100M, 2G, 1.5GiB)
+      --smaller SIZE   smaller than SIZE
+      --newer WHEN     modified after WHEN: a date (2025-01-31), a time
+                       (2025-01-31T12:00:00Z) or an age (90m, 12h, 7d)
+      --older WHEN     modified before WHEN
+      --json           one JSON object per line
+%s`, prog, common)
+	case "sync":
+		return fmt.Sprintf(`Usage: %[1]s sync [flags] SRC DST
+       %[1]s sync [flags] --job NAME
+       %[1]s sync --jobs
+
+Makes DST match SRC, as the TUI's sync does: a plan first (on stderr), then
+the copies, then — with --delete, and only if every copy succeeded — the
+deletions. One side may be a local directory:
+
+  local → s3     %[1]s sync ./site s3://bucket/www/
+  s3 → local     %[1]s sync s3://bucket/backups/ ~/backups
+  s3 → s3        %[1]s sync s3://bucket/a/ s3://other/a/   (server-side)
+  two-way        %[1]s sync --two-way ~/notes s3://bucket/notes/
+
+A two-way run copies each change the way it went since the last two-way run
+between the same pair (TUI or command line: they share the record), and
+lists paths changed on both sides as conflicts unless --conflicts settles
+them. A job saved in the TUI's sync form (Save job…) runs with --job; its
+own settings apply, and --dry-run and --permanent may be added.
+
+      --job NAME       run the profile's saved sync job NAME
+      --jobs           list the profile's saved sync jobs
+      --delete         delete what is not on the source side (two-way:
+                       propagate deletions)
+      --checksum       compare content by checksum, not size and time
+      --exclude PAT    leave out paths matching PAT (text, *.glob or re:regex;
+                       repeatable, or comma-separated)
+      --two-way        local ⇄ s3, both sides may change
+      --conflicts P    two-way conflicts: leave (default), newer, local, remote
+      --dry-run        print the plan on stdout and change nothing
+      --permanent      allow deletions on a safe-delete profile (they bypass
+                       the trash)
+%[2]s`, prog, common)
 	case "presign":
 		return fmt.Sprintf(`Usage: %s presign [flags] s3://bucket/key
 

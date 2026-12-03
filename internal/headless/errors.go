@@ -45,7 +45,7 @@ func s3Reason(err error) string {
 	case "NoSuchBucket":
 		return "no such bucket"
 	case "AccessDenied", "Forbidden":
-		return "access denied"
+		return deniedReason(err)
 	case "InvalidAccessKeyId", "SignatureDoesNotMatch":
 		return "the profile's credentials were refused (" + code + ")"
 	}
@@ -59,4 +59,25 @@ func s3Reason(err error) string {
 		return code + ": " + msg
 	}
 	return code
+}
+
+// deniedReason is "access denied" plus, in brackets, the IAM action that was
+// refused and AWS's own reason when it gave one — enough for a script's log
+// to say what to grant without rerunning anything.
+func deniedReason(err error) string {
+	p := model.ExplainAuth(err)
+	if p == nil {
+		return "access denied"
+	}
+	var extra []string
+	if len(p.Actions) > 0 {
+		extra = append(extra, "needs "+strings.Join(p.Actions, ", "))
+	}
+	if p.Cause != "" {
+		extra = append(extra, p.Cause)
+	}
+	if len(extra) == 0 {
+		return "access denied"
+	}
+	return "access denied (" + strings.Join(extra, "; ") + ")"
 }

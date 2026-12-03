@@ -444,7 +444,9 @@ func (u *tui) waitUntil(desc string, ok func(screen string) bool) string {
 	}
 }
 
-var fullPathRe = regexp.MustCompile(`FullPath:\s+(\S+)`)
+// fullPathRe reads the value up to the panel's border, so a key with
+// spaces in it ("a b.txt") is read whole; \S+ stopped at the first space.
+var fullPathRe = regexp.MustCompile(`FullPath:\s+(.*?)\s*(?:│|$)`)
 
 // highlighted reads the details panel's FullPath line: the key (or local
 // path) of the row under the cursor, or "" on the ".." row. Only the

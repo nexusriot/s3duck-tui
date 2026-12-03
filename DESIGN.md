@@ -12,7 +12,7 @@ Layered by **testability seam** rather than by MVC letter: what a package depend
 cmd/s3duck-tui/main.go
         │
         ▼
-internal/headless        ← ls / cat / cp / rm / presign without the TUI. No tview.
+internal/headless        ← ls / cat / cp / mv / rm / presign / stat / du / find / sync without the TUI. No tview.
 internal/controller      ← app state, keybindings, screen wiring (the remaining glue)
    ├── internal/session   ← Pane: location, listing, selection, history. No tview.
    ├── internal/ops       ← Download/Upload/Copy/Sync as values over narrow S3 ports. No tview.
@@ -22,6 +22,9 @@ internal/controller      ← app state, keybindings, screen wiring (the remainin
    ├── internal/profile   ← stored profile → model connection; which profile -p names
    ├── internal/qrterm    ← QR codes as half-block text
    ├── internal/imgterm   ← image decode/scale, half blocks, Kitty / iTerm2 / Sixel
+   ├── internal/syncer    ← sync engine: scan, plan, apply, two-way base, saved jobs. No tview.
+   ├── internal/match     ← the text / glob / regex query (filter, search, excludes, find --name)
+   ├── internal/usercmd   ← commands.json: parsing, placeholders, quoting, environment
    ├── internal/utils     ← small helpers (path split, rand string, clipboard)
    └── internal/ui/
         ├── shell        ← overlay stack + the non-blocking UI update queue
@@ -38,12 +41,14 @@ internal/controller      ← app state, keybindings, screen wiring (the remainin
 | `ops` | narrow S3 ports, a `Reporter` (and `model`'s types) | fake store + recording reporter |
 | `headless` | `profile`, `model`, `config` | the real SDK against an in-memory S3 fake |
 | `qrterm`, `imgterm` | nothing networked | plain unit tests |
+| `syncer` | `model`, `ops`, `match`, `config` | pure planner tests + the headless suite's fake S3 |
+| `match`, `usercmd` | nothing | plain unit tests (`match` through the controller's matcher tests and `find`'s) |
 | `ui/theme` | tcell | unit tests on a tcell simulation screen |
 | `ui/*` | tview | by hand, plus unit tests for the pure render helpers |
 
 DESIGN.md used to argue that `internal/controller` had to be large "because the modal flows are deeply coupled to tview's callback/page model; splitting them would mean passing around opaque page/modal handles". The premise was right and the conclusion was not — see [REFACTOR.md](REFACTOR.md). Handles had to be passed because an operation asked the user questions by *calling into* tview; once an operation emits an `ops.Question` and blocks on the answer instead, it needs no handle at all, and one runner renders every question for every operation.
 
-What is left in `internal/controller` is wiring, and it is still split by feature: `controller.go` (browser screen, navigation, listing, copy/move/rename/delete, search) plus `profiles.go` (the profiles screen), `sync.go`, `objectmeta.go`, `versions.go`, `keymap.go`, `listing.go`, `opresult.go`, `localpane.go`, `usage.go`, `preview.go`, `imagepreview.go`, `edit.go`, `newobject.go`, `qrcode.go`, `themes.go`, `match.go`, `guard.go`, `trash.go`, `verify.go`, `notify.go`, `audit.go`, `options.go`, `crossprofile.go`, `duplicates.go`, `overwrite.go` and `columns.go`. `internal/model` mirrors the shape: `model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go`, `checksum.go` and `local.go`.
+What is left in `internal/controller` is wiring, and it is still split by feature: `controller.go` (browser screen, navigation, listing, copy/move/rename/delete, search) plus `profiles.go` (the profiles screen), `sync.go`, `objectmeta.go`, `versions.go`, `keymap.go`, `listing.go`, `opresult.go`, `localpane.go`, `usage.go`, `preview.go`, `imagepreview.go`, `edit.go`, `newobject.go`, `qrcode.go`, `themes.go`, `commands.go` (custom commands), `twoway.go` and `syncjobs.go` (two-way sync and saved jobs, over `internal/syncer`), `previewlogs.go` (log preview), `match.go`, `guard.go`, `trash.go`, `verify.go`, `notify.go`, `audit.go`, `options.go`, `crossprofile.go`, `duplicates.go`, `overwrite.go` and `columns.go`. `internal/model` mirrors the shape: `model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go`, `checksum.go` and `local.go`.
 
 The tree is `gofmt`-, `go vet`- and `staticcheck`-clean; keep it that way. Controller actions that report exclusively through modals (`Delete`, `Upload`) return nothing rather than an always-nil `error`, so a caller can't be misled into writing a dead error branch.
 
@@ -715,9 +720,45 @@ Inside the TUI an `imageBox` primitive draws half blocks — the upper pixel as 
 
 The app names colours in three ways — tview's `Styles`, widget colours set in code, and some two hundred inline tags (`[white]`, `[red]`) — and every one of them is one of the sixteen named terminal colours. A theme is therefore a palette, not a style sheet: a map from those names to what to draw, applied by a `tcell.Screen` wrapper (`theme.Screen`) that rewrites each cell's style in `SetContent`, `Fill` and `SetStyle`. Nothing that draws knows a theme exists, and a widget added later is themed without a change. `Clear` is overridden to fill with the themed background, since tcell's own clears to the default style.
 
-tview reads cells back (`GetContent`) and redraws them, so a style may pass through the map twice; every target is resolved to RGB or `ColorDefault` and never to another name, which makes the second pass a no-op. RGB colours are not names, so pictures and QR codes are left alone. The `default` theme is the identity and does not wrap the screen at all, so the default path is byte-for-byte what it was. The screen is handed to tview (`SetScreen`, which initialises it) just before `Run`.
+tview reads cells back (`GetContent`) and redraws them, so a style may pass through the map twice; every target is resolved to RGB or `ColorDefault` and never to another name, which makes the second pass a no-op. RGB colours are not names, so pictures and QR codes are left alone. The screen is always wrapped (`theme.NewScreen`) so the theme can be swapped while running (`SetTheme`, an atomic pointer read on every cell); the identity theme passes styles through untouched and clears with tcell's own `Clear`, so the default path draws what it always did. The screen is handed to tview (`SetScreen`, which initialises it) just before `Run`.
 
 `--theme` / `S3DUCK_THEME` name a built-in and skip `theme.json`, so the flag always means what it says; otherwise the file names the base and overrides colours. An unknown explicit name is a usage error (exit 2, checked in `ValidateLaunch`); everything wrong in the file is a startup warning and the usable part still applies — the keymap's rule.
+
+The switcher (`, T`, `ChooseTheme`) previews the highlighted built-in as the cursor moves — `theme.Named` lays `theme.json`'s colour overrides over it, so a user's tweaks survive the switch — Enter keeps it for the run, `s` saves it with `theme.SaveChoice` (patches only the `"theme"` key, writes through a temp file and rename, and refuses to touch a file it cannot parse), Esc restores the theme the dialog opened with.
+
+## Custom commands (`internal/usercmd`, `internal/controller/commands.go`)
+
+`commands.json` is parsed by `usercmd`, which knows nothing of tview or S3: `Load` returns the usable commands and a warning per bad one (the keymap's rule), `Expand` substitutes placeholders, `Env` builds the `S3DUCK_*` variables. Every substituted value is quoted for the shell that runs it (`'…'` for `/bin/sh -c`, `"…"` for `cmd /C`), so a key with spaces, quotes or `$(…)` is one inert argument; a template cannot opt out. `${VAR}` and anything not a lowercase word in braces is left alone, so shell syntax keeps working. Singular placeholders need exactly one target; the plural ones expand to every marked item.
+
+The controller binds each command to an action id `cmd:N` through the ordinary keymap (`bindCommands`), so a command key is just another binding: it shows in `Ctrl+H`, a clash with a built-in is a warning and the command wins. `RunCommand` probes the template first (refusing `{url}`/`{local}` on folders before any work), then presigns and downloads only what the template uses, into a per-run temp directory removed on exit. *terminal* mode suspends the app (`App.Suspend`) from a goroutine, as the editor does; *background* keeps a tail of stderr for the failure toast; *output* caps at 1 MiB. Credentials go into the environment only with `"credentials": true`: a command that does not need the secret never sees it.
+
+Workers behind a cancellable wait end through `finishWait`, which reads whether the user cancelled *before* releasing the context and hands that answer to the UI callback. The first version read `ctx.Err()` inside the queued callback, after the worker's own deferred `cancel()`, so it always looked cancelled: an *output* command's result and any `{url}` / `{local}` fetch error were silently dropped. The e2e run on a remote host caught it; `TestFinishWaitReportsCancellationAsOfTheWorkersEnd` pins it. The startup warning dialog is also named after the file at fault (`startupWarningsTitle`), since it said "Keymap" for a broken `commands.json`.
+
+## Sync engine and saved jobs (`internal/syncer`, `internal/controller/syncjobs.go`, `internal/headless/sync.go`)
+
+Sync used to live in the controller: the scan (`collectSides`), the planners, `applySyncOp` and the two-way base were methods or helpers beside the form. A headless `sync` could not reach any of it without importing tview, so it moved, whole and with its tests, to `internal/syncer`; the controller keeps the form, the plan preview and the hand-off to its runner. `syncer.Spec` is the old `syncSpec` with exported fields; `Collect`, `Plan`, `PlanTwoWay` and `ApplyOp` are the old functions; `Operation` and `TwoWayOperation` build the `ops.Sync` both front ends run — the TUI through its runner (job queue, progress modal, retry), the command line by calling `Run` with a stderr reporter and no gate. No sync rule differs between the two, and a two-way pair has one base file whichever ran it (`StatePath` hashes the profile name, the absolute local directory and `bucket/prefix/`).
+
+A saved job is the sync form's answers under a name, stored per profile in `config.json` (`sync_jobs`, written through `WriteConfig` as bookmarks are). `syncer.Job` and `JobSpec` convert between a spec and a job; `JobSpec` validates exactly as the form does (direction, buckets, exclude patterns, overlapping prefixes), so a hand-edited job the form would refuse is refused when run. The form's *Save job…* stores the current answers; `, j` lists the jobs (Enter previews one with Apply, Del removes it) and the palette has an entry per job. In the TUI a job always previews first, as the form does; on the command line `sync --job NAME` applies directly and `--dry-run` prints the plan — the convention of every other sync tool, and what cron needs.
+
+The command line adds one guard the TUI does not: a run that may delete objects on a safe-delete profile needs `--permanent`, as `rm` does, because sync's deletions are real ones and a script is never shown the plan first.
+
+## Two-way sync (`internal/syncer/twoway.go`)
+
+A one-way sync needs only the two sides; a two-way one also needs to know what they looked like when they last agreed, or it cannot tell an edit from a stale copy, or a deletion from a creation. That record — per path: local size and mtime, remote size, mtime and ETag — is the *base*, stored per (profile, absolute local dir, remote) under the state directory. `planTwoWay` is pure: for each path it classifies each side against the base as unchanged / changed / created / deleted (remote changes by ETag, which a rewrite always moves; local ones by size + mtime) and picks the op from the decision table; a change on both sides is a conflict unless the contents match, and the policy settles it or leaves it listed. With delete-extraneous off a deletion is undone by copying the survivor back, so nothing is lost silently. A first run has no base: one-sided paths are copied, matching ones (by size, or checksum when the form asks) are recorded, and nothing is deleted.
+
+The plan runs through the same `ops.Sync` as a one-way sync, each op carrying its direction. `ops.Sync` gained an `After` hook, run once with the result (on a non-cancelled context) and reported as a *sync state* failure if it errors: there the controller rescans both sides and `nextBase` records only paths that ended in agreement. A failed copy, a conflict left alone, or a delete the writes-then-deletes barrier skipped keeps its old base entry, so the next run sees the same difference again rather than mistaking it for a settled state.
+
+## AccessDenied explained (`internal/model/explain.go`)
+
+`ExplainAuth` turns an SDK error into an `AuthProblem` when it is one: the error code (AccessDenied, a bare 403 HEAD, InvalidAccessKeyId, SignatureDoesNotMatch, ExpiredToken, RequestTimeTooSkewed, SSO expiry…), the IAM actions the failed operation needs (a table from SDK operation name; `ListObjectsV2` → `s3:ListBucket`), and what AWS's detailed message says when there is one (`User: … is not authorized to perform: … on resource: … because no … policy allows …`), from which the cause is named. The caller comes from `sts:GetCallerIdentity`, once per model and only on AWS endpoints with credentials — a MinIO server has no STS and an anonymous profile no identity. The controller fetches it off the UI goroutine before the error toast opens; the headless commands use the same parser for their one-line reason without the STS call.
+
+## Log preview (`internal/controller/previewlogs.go`)
+
+Before the format switch, the preview tries the log formats on text and JSON bodies: a line classifier (S3 server access, ALB, combined/common) over a tokenizer that understands quoted and bracketed fields, CloudFront by its `#Fields:` header, CloudTrail by streaming `Records` with a `json.Decoder` so a ranged (cut) body still shows the records that arrived. The first line picks the format; later lines that do not parse as it are counted in the label, not hidden. The table goes through the CSV preview's `renderTable`, and `r` shows the raw text as before.
+
+## Headless inspection (`internal/headless/inspect.go`)
+
+`stat`, `du` and `find`, and `mv` beside them. `--json` writes JSON Lines for listings (`ls`, `find`) so a pipe can start before the listing ends, and one document for `stat` and `du`. `find --name` uses `internal/match`, the same matcher as the TUI's filter — it moved out of the controller so the headless package need not import tview. `mv` is `MoveKeys` (copy, then delete each source), refuses read-only profiles, and with `-n` leaves both the destination and its source alone when the destination exists.
 
 ## Headless commands (`internal/headless`, `internal/profile`)
 
@@ -799,9 +840,25 @@ Profiles are stored in `~/.config/s3duck-tui/config.json` (mode `0600`), created
   "trash":            false,
   "trash_prefix":     "",
   "last_bucket":      "reports",
-  "last_prefix":      "2026/"
+  "last_prefix":      "2026/",
+  "sync_jobs": [
+    {"name": "site", "direction": "upload", "local": "~/site", "bucket": "www", "prefix": "",
+     "delete": true, "checksum": false, "exclude": [".git"]},
+    {"name": "dr", "direction": "remote", "bucket": "data", "prefix": "",
+     "dst_bucket": "data-dr", "dst_prefix": "mirror/"},
+    {"name": "notes", "direction": "two-way", "local": "~/notes", "bucket": "me", "prefix": "notes/",
+     "conflicts": "newer"}
+  ]
 }
 ```
+
+`sync_jobs` are saved sync runs (see *Sync engine and saved jobs*):
+`"direction"` is `"upload"`, `"download"`, `"remote"` or `"two-way"`;
+`"bucket"` / `"prefix"` are the remote side the form was opened on (the
+source of a download or a remote copy, the destination otherwise);
+`"dst_bucket"` / `"dst_prefix"` the remote copy's destination; `"local"` the
+directory (`~` allowed); `"delete"`, `"checksum"`, `"exclude"` and
+`"conflicts"` the form's other fields.
 
 The second group — all but `last_bucket` / `last_prefix`, which are recorded
 automatically (see *Persistent activity log and session restore*) — is edited
@@ -1525,7 +1582,7 @@ goroutine. A remembered bucket that has since gone leaves the user on the
 bucket list: the failed jump still lists the pane, which used to be left
 showing the profile rows — where Enter opened a profile.
 
-## Query syntax (`internal/controller/match.go`)
+## Query syntax (`internal/match`, wrapped by `internal/controller/match.go`)
 
 The filter and the search were case-insensitive substring tests. One matcher
 now serves the in-listing filter, the recursive search and sync's exclude list,
@@ -1662,7 +1719,7 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | ~~Sync compares size + mtime, not content~~ | **Fixed (optional).** The sync form's *Compare content by checksum* fills `SyncEntry.Sum` from the object's stored whole-object checksum (or its plain-MD5 ETag) and a locally computed one, and `planSync` compares those when both sides agree on the algorithm. It costs one request per remote object and a full read per local one, so it is a choice rather than the default; paths where either side cannot produce a comparable sum fall back to size+mtime. |
 | **An upload sync straight after a download sync re-uploads** | A downloaded file's local mtime is its download time, which is newer than the object's `LastModified`. Reversing the direction therefore sees "source is newer" for every file and re-sends them once (sizes are equal, so nothing is corrupted, and the second reversal is a no-op). This matches `aws s3 sync` semantics; the dry-run plan shows it before anything moves — and *Compare content by checksum* avoids it entirely. |
 | ~~Sync applies one operation at a time~~ | **Fixed.** `ops.Sync` uses a worker pool (4 wide, or the profile's `transfer_workers`) with a writes-then-deletes barrier (see *Sync* above). |
-| **Sync direction is one-way** | Each run treats one side as the source of truth. There is no bidirectional merge and no conflict resolution — the newer-wins rule only ever applies in the chosen direction. |
+| ~~Sync direction is one-way~~ | **Fixed.** *local ⇄ remote* merges both ways against a recorded base, with a conflict policy (see *Two-way sync*). remote ⇄ remote stays one-way. |
 | **Download sync and unusual keys** | A non-canonical key such as `a//b.txt` is planned as a create of `a//b.txt` *and* a delete of the local `a/b.txt` — the same file — so delete-extraneous removes what the run just downloaded. (Symlinked local subdirectories are no longer written through: sync leaves them out on both sides, see *Sync*.) |
 | **Static session tokens expire, silently** | A *stored* temporary credential is used as-is: when it expires, calls start failing with an auth error and s3duck neither refreshes it nor warns beforehand. The fix is not to store one — set the profile's `aws_profile` instead and the SDK re-resolves (and re-runs SSO / assume-role) on expiry. |
 | **An ordinary delete on a versioned bucket frees nothing** | `d` (and a move's delete half) writes delete markers, as S3 defines it, so the history and its storage stay; the deleted keys are reachable with `, D`. To free the space, purge (`, X`). Deleting a bucket purges it. |
@@ -1693,9 +1750,9 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | **The keymap covers the browser only** | `keys.json` rebinds the browser's actions; the profiles screen and the modal overlays keep their built-in keys. Rebinding a chord the modals also use (Esc, Enter) affects only the browser. |
 | **The activity log is append-only and unencrypted** | It records profile and bucket names, the object name for single-object actions and each downloaded key, and counts for bulk ones (a folder delete or copy, a sync) — never credentials — at mode 0600, rotated once at 2 MiB. Delete the file to clear it; there is no in-app purge. |
 | **Ctrl+C does not save the location** | tview handles Ctrl+C by stopping the application directly, past `Stop`, so the last location is not written; quit with Ctrl+Q to keep it. |
-| **Headless commands are one profile, one object at a time** | `cp` between buckets is a server-side copy, so it stays inside one profile (`>` in the TUI streams across profiles); recursive copies do not use `transfer_workers`; there is no headless `sync` yet. A hard-killed download leaves its hidden temp file. |
+| **Headless commands are one profile, one object at a time** | `cp` between buckets is a server-side copy, so it stays inside one profile (`>` in the TUI streams across profiles); recursive copies do not use `transfer_workers` (`sync` does). A hard-killed download leaves its hidden temp file. |
 | **The full-resolution image view guesses the cell size** | Where the terminal reports no pixel size, Sixel output assumes 10×20-pixel cells and may come out smaller or larger than the screen; Kitty and iTerm2 scale by cells and are unaffected. Detection cannot see through tmux or screen. An animated GIF shows its first frame. |
-| **A theme is chosen at startup** | There is no in-app switcher; restart with another `--theme`. A terminal without truecolor approximates the RGB palettes with its nearest colours. |
+| **Truecolor themes on 256-colour terminals** | `, T` switches theme live, but a terminal without truecolor approximates the RGB palettes with its nearest colours. |
 | **The version diff is bounded by line count** | `unifiedDiff`'s LCS table is quadratic in lines, so `maxDiffCells` (4 Mi cells, two ~2 000-line files) bounds it rather than the 1 MiB body cap, which would permit a multi-gigabyte table. A larger pair is declined with both line counts named; download the two versions and diff them locally. |
 
 ---

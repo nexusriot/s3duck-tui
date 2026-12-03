@@ -203,6 +203,12 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		writeXML(w, struct {
 			XMLName xml.Name `xml:"DeleteResult"`
 		}{})
+	case r.Method == http.MethodGet && q.Has("tagging"):
+		if _, ok := objs[key]; !ok {
+			notFound(w, false)
+			return
+		}
+		_, _ = w.Write([]byte(xml.Header + `<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>team</Key><Value>data</Value></Tag></TagSet></Tagging>`))
 	case r.Method == http.MethodHead || r.Method == http.MethodGet:
 		data, ok := objs[key]
 		if !ok {

@@ -52,6 +52,9 @@ type Config struct {
 	TransferWorkers int `json:"transfer_workers,omitempty"`
 	// Bookmarks are saved bucket+prefix locations for this profile.
 	Bookmarks []Bookmark `json:"bookmarks,omitempty"`
+	// SyncJobs are saved sync runs for this profile, re-run from the TUI
+	// (leader j, the palette) or with 's3duck-tui sync --job NAME'.
+	SyncJobs []SyncJob `json:"sync_jobs,omitempty"`
 
 	// AWSProfile delegates credentials to the AWS SDK's own resolution chain
 	// for that ~/.aws profile, instead of the static keys above. It is what
@@ -127,6 +130,29 @@ type Bookmark struct {
 	Name   string `json:"name"`
 	Bucket string `json:"bucket"`
 	Prefix string `json:"prefix"`
+}
+
+// SyncJob is a saved sync: what the sync form asks for, under a name.
+//
+// Bucket and Prefix are the remote side the form was opened on: the
+// destination of an upload and of a two-way run, the source of a download and
+// of a remote → remote copy (whose destination is DstBucket / DstPrefix).
+type SyncJob struct {
+	Name string `json:"name"`
+	// Direction is "upload", "download", "remote" or "two-way".
+	Direction string `json:"direction"`
+	// Local is the local directory; a leading "~" is the home directory.
+	Local     string   `json:"local,omitempty"`
+	Bucket    string   `json:"bucket"`
+	Prefix    string   `json:"prefix,omitempty"`
+	DstBucket string   `json:"dst_bucket,omitempty"`
+	DstPrefix string   `json:"dst_prefix,omitempty"`
+	Delete    bool     `json:"delete,omitempty"`
+	Checksum  bool     `json:"checksum,omitempty"`
+	Exclude   []string `json:"exclude,omitempty"`
+	// Conflicts settles a two-way run's conflicts: "leave" (the default),
+	// "newer", "local" or "remote".
+	Conflicts string `json:"conflicts,omitempty"`
 }
 
 // WriteConfig saves the whole in-memory profile list. It is for explicit user
@@ -372,6 +398,13 @@ func (c *Config) clone() *Config {
 	}
 	if c.PublicBuckets != nil {
 		out.PublicBuckets = append([]string(nil), c.PublicBuckets...)
+	}
+	if c.SyncJobs != nil {
+		out.SyncJobs = make([]SyncJob, len(c.SyncJobs))
+		for i, j := range c.SyncJobs {
+			j.Exclude = append([]string(nil), j.Exclude...)
+			out.SyncJobs[i] = j
+		}
 	}
 	if c.Region != nil {
 		region := *c.Region

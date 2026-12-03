@@ -206,7 +206,8 @@ func TestRoadmapDoesNotPromiseWhatShipped(t *testing.T) {
 	pending := roadmap[strings.Index(roadmap, "## Next"):]
 
 	shipped := map[string]string{
-		"Sync include/exclude globs":   "applyExcludes",
+		"Sync include/exclude globs":   "ApplyExcludes",
+		"Saved sync jobs":              "RunSyncJob",
 		"Read-only profile flag":       "readOnlyBlocked",
 		"OS keyring":                   "", // still open, must NOT be flagged
 		"Summary by storage class":     "classBreakdown",

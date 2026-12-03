@@ -247,6 +247,14 @@ func renderPreview(in previewInput) previewOutput {
 		return previewOutput{body: raw, label: label(rawLabel)}
 	}
 
+	// Logs before JSON and text: a CloudTrail file is JSON, an access log is
+	// text, and either reads far better as columns.
+	if format == formatText || format == formatJSON {
+		if body, what, ok := renderLog(data, whole); ok {
+			return previewOutput{body: body, label: label(what), raw: raw}
+		}
+	}
+
 	switch format {
 	case formatTar:
 		if body, n, ok := tarListing(data, whole); ok {
@@ -458,6 +466,14 @@ func csvTable(data []byte, comma rune, whole bool) (body string, rows int, ok bo
 	if reachedEnd && !whole && len(records) > 1 && !bytes.HasSuffix(data, []byte("\n")) {
 		records = records[:len(records)-1]
 	}
+	return renderTable(records)
+}
+
+// renderTable lays records out as aligned columns, the first record as the
+// header. At most csvMaxRows data rows are drawn; records may hold one more
+// to say that more exist. ok is false when there is nothing table-shaped to
+// draw: no records, a single column, or more than csvMaxCols.
+func renderTable(records [][]string) (body string, rows int, ok bool) {
 	if len(records) == 0 {
 		return "", 0, false
 	}

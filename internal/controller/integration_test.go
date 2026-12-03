@@ -8,7 +8,7 @@
 // apply, and safe delete is a server-side move into a trash prefix — the
 // model supplies the pieces, and the decisions that can lose data are the
 // composition. internal/model's suite covers the pieces and cannot see the
-// composition at all; the unit suite covers planSync's arithmetic against
+// composition at all; the unit suite covers syncer.Plan's arithmetic against
 // hand-built entry lists and never touches a server.
 //
 // That gap is not hypothetical: Empty Trash shipped as a silent no-op, because
@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/syncer"
 )
 
 // itModel builds a client against the configured endpoint, skipping when none
@@ -63,6 +64,13 @@ func itBucket(t *testing.T, m *model.Model, name string) *model.Object {
 	ctx := context.Background()
 	_ = m.CreateBucket(&name, false)
 	bucket := &model.Object{Key: &name, Ot: model.Bucket}
+	// Best effort, every version included: against a shared, persistent
+	// server the suite used to leave one bucket per test behind. What a
+	// crashed run leaves is still cleared below, at the next start.
+	t.Cleanup(func() {
+		_ = m.EmptyBucket(context.Background(), bucket)
+		_ = m.DeleteBucket(&name)
+	})
 	objs, err := m.ListObjects(ctx, "", bucket)
 	if err != nil {
 		t.Fatalf("listing %s: %v", name, err)
@@ -122,19 +130,19 @@ func itTree(t *testing.T, files map[string]string) string {
 
 // runSyncPlan applies every operation in a reviewed plan, the way ops.Sync
 // drives it: writes first, then deletes.
-func runSyncPlan(t *testing.T, c *Controller, mdl *model.Model, spec syncSpec, plan []syncOp) {
+func runSyncPlan(t *testing.T, c *Controller, mdl *model.Model, spec syncer.Spec, plan []syncer.Op) {
 	t.Helper()
 	ctx := context.Background()
-	writes, deletes := []syncOp{}, []syncOp{}
+	writes, deletes := []syncer.Op{}, []syncer.Op{}
 	for _, op := range plan {
-		if op.Kind == syncDelete {
+		if op.Kind == syncer.Delete {
 			deletes = append(deletes, op)
 			continue
 		}
 		writes = append(writes, op)
 	}
 	for _, op := range append(writes, deletes...) {
-		if err := c.applySyncOp(ctx, mdl, spec, op, func(int64) {}); err != nil {
+		if err := syncer.ApplyOp(ctx, mdl, spec, op, func(int64) {}); err != nil {
 			t.Fatalf("applySyncOp(%s %s): %v", op.Kind, op.Rel, err)
 		}
 	}
@@ -164,21 +172,21 @@ func TestIntegrationSyncUploadRoundTrip(t *testing.T) {
 	itPut(t, m, bucket, "mirror/a.txt", "old content, different size")
 	itPut(t, m, bucket, "untouched/keep.txt", "not part of this sync")
 
-	spec := syncSpec{
-		dir:       syncUpload,
-		localDir:  root,
-		dstBucket: bucket,
-		dstPrefix: "mirror/",
-		del:       true,
+	spec := syncer.Spec{
+		Dir:       syncer.Upload,
+		LocalDir:  root,
+		DstBucket: bucket,
+		DstPrefix: "mirror/",
+		Del:       true,
 	}
 
-	src, dst, err := c.collectSides(ctx, m, spec)
+	src, dst, err := syncer.Collect(ctx, m, spec)
 	if err != nil {
 		t.Fatalf("collectSides: %v", err)
 	}
-	plan := planSync(src, dst, spec.del)
+	plan := syncer.Plan(src, dst, spec.Del)
 
-	st := summarizeSync(plan)
+	st := syncer.Summarize(plan)
 	if st.Creates != 2 || st.Updates != 1 || st.Deletes != 1 {
 		t.Fatalf("plan = %d creates, %d updates, %d deletes; want 2/1/1 (plan: %v)",
 			st.Creates, st.Updates, st.Deletes, plan)
@@ -205,11 +213,11 @@ func TestIntegrationSyncUploadRoundTrip(t *testing.T) {
 
 	// A second run over an already-mirrored tree must plan nothing at all;
 	// otherwise sync re-uploads (and re-deletes) on every invocation.
-	src, dst, err = c.collectSides(ctx, m, spec)
+	src, dst, err = syncer.Collect(ctx, m, spec)
 	if err != nil {
 		t.Fatalf("collectSides (second pass): %v", err)
 	}
-	if again := planSync(src, dst, spec.del); len(again) != 0 {
+	if again := syncer.Plan(src, dst, spec.Del); len(again) != 0 {
 		t.Errorf("a second sync of an unchanged tree planned %d operation(s): %v", len(again), again)
 	}
 }
@@ -231,19 +239,19 @@ func TestIntegrationSyncDownloadRoundTrip(t *testing.T) {
 		"a.txt":     "stale and a different size entirely",
 	})
 
-	spec := syncSpec{
-		dir:       syncDownload,
-		localDir:  root,
-		srcBucket: bucket,
-		srcPrefix: "src/",
-		del:       true,
+	spec := syncer.Spec{
+		Dir:       syncer.Download,
+		LocalDir:  root,
+		SrcBucket: bucket,
+		SrcPrefix: "src/",
+		Del:       true,
 	}
 
-	src, dst, err := c.collectSides(ctx, m, spec)
+	src, dst, err := syncer.Collect(ctx, m, spec)
 	if err != nil {
 		t.Fatalf("collectSides: %v", err)
 	}
-	plan := planSync(src, dst, spec.del)
+	plan := syncer.Plan(src, dst, spec.Del)
 	runSyncPlan(t, c, m, spec, plan)
 
 	local, err := model.WalkLocal(root)
@@ -282,17 +290,17 @@ func TestIntegrationSyncChecksumSeesInPlaceEdit(t *testing.T) {
 	root := itTree(t, map[string]string{"note.txt": "aaaaa"})
 	local := filepath.Join(root, "note.txt")
 
-	spec := syncSpec{
-		dir: syncUpload, localDir: root,
-		dstBucket: bucket, dstPrefix: "m/", checksum: true,
+	spec := syncer.Spec{
+		Dir: syncer.Upload, LocalDir: root,
+		DstBucket: bucket, DstPrefix: "m/", Checksum: true,
 	}
 
 	// First pass uploads it.
-	src, dst, err := c.collectSides(ctx, m, spec)
+	src, dst, err := syncer.Collect(ctx, m, spec)
 	if err != nil {
 		t.Fatalf("collectSides: %v", err)
 	}
-	runSyncPlan(t, c, m, spec, planSync(src, dst, false))
+	runSyncPlan(t, c, m, spec, syncer.Plan(src, dst, false))
 
 	// Rewrite to the same length and restore the old mtime, so size+mtime
 	// cannot tell the two apart.
@@ -310,21 +318,21 @@ func TestIntegrationSyncChecksumSeesInPlaceEdit(t *testing.T) {
 	// Without content comparison the edit is invisible — that is the
 	// documented hole this mode closes, so pin it rather than assume it.
 	plain := spec
-	plain.checksum = false
-	src, dst, err = c.collectSides(ctx, m, plain)
+	plain.Checksum = false
+	src, dst, err = syncer.Collect(ctx, m, plain)
 	if err != nil {
 		t.Fatalf("collectSides (size+mtime): %v", err)
 	}
-	if blind := planSync(src, dst, false); len(blind) != 0 {
+	if blind := syncer.Plan(src, dst, false); len(blind) != 0 {
 		t.Errorf("size+mtime unexpectedly saw the edit (%v); the checksum assertion below proves nothing", blind)
 	}
 
-	src, dst, err = c.collectSides(ctx, m, spec)
+	src, dst, err = syncer.Collect(ctx, m, spec)
 	if err != nil {
 		t.Fatalf("collectSides (checksum): %v", err)
 	}
-	plan := planSync(src, dst, false)
-	if len(plan) != 1 || plan[0].Kind != syncUpdate || plan[0].Rel != "note.txt" {
+	plan := syncer.Plan(src, dst, false)
+	if len(plan) != 1 || plan[0].Kind != syncer.Update || plan[0].Rel != "note.txt" {
 		t.Fatalf("checksum sync planned %v, want one update of note.txt", plan)
 	}
 	if !strings.Contains(plan[0].Reason, "content differs") {
@@ -342,7 +350,7 @@ func TestIntegrationSyncChecksumSeesInPlaceEdit(t *testing.T) {
 }
 
 // TestIntegrationSyncExcludesProtectTheDestination pins the safety property
-// applyExcludes exists for: an excluded path must not be seen by the planner
+// syncer.ApplyExcludes exists for: an excluded path must not be seen by the planner
 // at all, or a delete-extraneous run would decide the destination's copy is
 // extraneous and remove it.
 func TestIntegrationSyncExcludesProtectTheDestination(t *testing.T) {
@@ -358,17 +366,17 @@ func TestIntegrationSyncExcludesProtectTheDestination(t *testing.T) {
 	// The destination already holds the excluded tree.
 	itPut(t, m, bucket, "m/node_modules/x.js", "vendored")
 
-	spec := syncSpec{
-		dir: syncUpload, localDir: root,
-		dstBucket: bucket, dstPrefix: "m/",
-		del: true, exclude: []string{"node_modules"},
+	spec := syncer.Spec{
+		Dir: syncer.Upload, LocalDir: root,
+		DstBucket: bucket, DstPrefix: "m/",
+		Del: true, Exclude: []string{"node_modules"},
 	}
 
-	src, dst, err := c.collectSides(ctx, m, spec)
+	src, dst, err := syncer.Collect(ctx, m, spec)
 	if err != nil {
 		t.Fatalf("collectSides: %v", err)
 	}
-	plan := planSync(src, dst, spec.del)
+	plan := syncer.Plan(src, dst, spec.Del)
 	for _, op := range plan {
 		if strings.Contains(op.Rel, "node_modules") {
 			t.Fatalf("an excluded path reached the plan: %s %s", op.Kind, op.Rel)
@@ -429,7 +437,7 @@ func TestIntegrationTrashRoundTrip(t *testing.T) {
 		}
 	}
 	if restoredReport == "" {
-		t.Fatalf("the folder's contents are not under the trash: %v", itKeys(t, m, bucket, trash))
+		t.Fatalf("the folder's contents are not under the Trash: %v", itKeys(t, m, bucket, trash))
 	}
 	if got := restoreKeyFrom(trash, restoredReport); got != "docs/report.pdf" {
 		t.Errorf("restoreKeyFrom(%q) = %q, want docs/report.pdf", restoredReport, got)
@@ -454,7 +462,7 @@ func TestIntegrationTrashRoundTrip(t *testing.T) {
 		t.Fatal("nothing left in the trash to empty")
 	}
 	if err := c.trashTarget(ctx, m, bucket, deleteTarget{name: trash, key: trash, isFolder: true}, trash); err != nil {
-		t.Fatalf("emptying the trash: %v", err)
+		t.Fatalf("emptying the Trash: %v", err)
 	}
 	if after := itKeys(t, m, bucket, trash); len(after) != 0 {
 		t.Errorf("the trash still holds %v after being emptied", after)

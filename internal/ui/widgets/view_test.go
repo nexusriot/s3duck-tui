@@ -336,3 +336,53 @@ func TestCenterModalFollowsItsSpace(t *testing.T) {
 		}
 	}
 }
+
+// The details panel's box starts and ends on the same rows as the list's box
+// beside it: the pane's header and filter lines are outside the list's border,
+// so the details column keeps the same one-row margins instead of spanning
+// them (a box one row taller at each end, which read as misaligned).
+func TestDetailsBoxLinesUpWithTheList(t *testing.T) {
+	const w, h = 100, 20
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatalf("init simulation screen: %v", err)
+	}
+	defer screen.Fini()
+	screen.SetSize(w, h)
+
+	v := NewView()
+	v.ShowSinglePane()
+	v.Pages.SetRect(0, 0, w, h)
+	v.Pages.Draw(screen)
+	screen.Show()
+
+	rows := strings.Split(renderScreen(t, screen), "\n")
+	_, _, listW, _ := v.cols[0].GetRect()
+	var listTop, listBottom, detailsTop, detailsBottom = -1, -1, -1, -1
+	for y, row := range rows {
+		r := []rune(row)
+		if len(r) < w {
+			continue
+		}
+		if c := r[0]; c == '┌' || c == '╔' {
+			listTop = y
+		}
+		if c := r[0]; c == '└' || c == '╚' {
+			listBottom = y
+		}
+		if c := r[listW]; c == '┌' || c == '╔' {
+			detailsTop = y
+		}
+		if c := r[listW]; c == '└' || c == '╚' {
+			detailsBottom = y
+		}
+	}
+	if listTop < 0 || detailsTop < 0 || listBottom < 0 || detailsBottom < 0 {
+		t.Fatalf("borders not found (list %d-%d, details %d-%d):\n%s",
+			listTop, listBottom, detailsTop, detailsBottom, strings.Join(rows, "\n"))
+	}
+	if listTop != detailsTop || listBottom != detailsBottom {
+		t.Errorf("list box spans rows %d-%d, details box %d-%d; want the same rows:\n%s",
+			listTop, listBottom, detailsTop, detailsBottom, strings.Join(rows, "\n"))
+	}
+}
