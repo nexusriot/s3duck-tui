@@ -11,7 +11,7 @@ import (
 
 // readDoc loads a documentation file from the repository root. The keys,
 // action names and config fields it checks are contracts a user reads in the
-// README and types, so they are asserted against the code rather than kept in
+// docs/CONFIGURING.md and types, so they are asserted against the code rather than kept in
 // step by hand.
 func readDoc(t *testing.T, name string) string {
 	t.Helper()
@@ -38,10 +38,10 @@ func docChords(doc string) map[string]bool {
 }
 
 func TestReadmeDocumentsEveryDefaultBinding(t *testing.T) {
-	readme := readDoc(t, "README.md")
+	readme := readDoc(t, "docs/CONFIGURING.md")
 	chords := docChords(readme)
 
-	// Spellings the README may legitimately use for a chord.
+	// Spellings CONFIGURING.md may legitimately use for a chord.
 	aliases := map[string][]string{
 		"Delete":    {"Del", "Del / Delete"},
 		"Backspace": {"Backspace"},
@@ -80,14 +80,14 @@ func TestReadmeDocumentsEveryDefaultBinding(t *testing.T) {
 	}
 	sort.Strings(missing)
 	if len(missing) > 0 {
-		t.Errorf("README's hotkey tables do not document:\n  %s", strings.Join(missing, "\n  "))
+		t.Errorf("CONFIGURING.md's hotkey tables do not document:\n  %s", strings.Join(missing, "\n  "))
 	}
 }
 
 func TestReadmeKeysAreRealBindings(t *testing.T) {
 	// The other direction: a table row naming a key that nothing binds would
 	// send a user hunting for a feature that does not exist.
-	readme := readDoc(t, "README.md")
+	readme := readDoc(t, "docs/CONFIGURING.md")
 	km := loadKeymap(t.TempDir() + "/absent.json")
 
 	bound := map[string]bool{}
@@ -127,7 +127,7 @@ func TestReadmeKeysAreRealBindings(t *testing.T) {
 	}
 	sort.Strings(unknown)
 	if len(unknown) > 0 {
-		t.Errorf("README documents keys nothing binds: %v", unknown)
+		t.Errorf("CONFIGURING.md documents keys nothing binds: %v", unknown)
 	}
 }
 
@@ -151,7 +151,7 @@ func TestEveryActionHasAKeyAndAHandler(t *testing.T) {
 
 func TestDocsDocumentEveryProfileField(t *testing.T) {
 	// Every persisted config field is part of the file format, so both the
-	// README (where a user edits it) and DESIGN.md (where the shape is
+	// CONFIGURING.md (where a user edits it) and DESIGN.md (where the shape is
 	// recorded) must name it.
 	cfgSrc, err := os.ReadFile("../../internal/config/config.go")
 	if err != nil {
@@ -162,7 +162,7 @@ func TestDocsDocumentEveryProfileField(t *testing.T) {
 		t.Fatalf("only %d json fields found; the parser is broken, not the docs", len(fields))
 	}
 
-	for _, doc := range []string{"README.md", "DESIGN.md"} {
+	for _, doc := range []string{"docs/CONFIGURING.md", "docs/DESIGN.md"} {
 		text := readDoc(t, doc)
 		var missing []string
 		for _, f := range fields {
@@ -177,9 +177,9 @@ func TestDocsDocumentEveryProfileField(t *testing.T) {
 }
 
 func TestKeymapExampleActionsExist(t *testing.T) {
-	// The keys.json example in the README must use real action names, or
+	// The keys.json example in CONFIGURING.md must use real action names, or
 	// copying it produces a file the app reports as invalid.
-	readme := readDoc(t, "README.md")
+	readme := readDoc(t, "docs/CONFIGURING.md")
 	block := readme[strings.Index(readme, `"leader":`):]
 	block = block[:strings.Index(block, "```")]
 
@@ -193,7 +193,7 @@ func TestKeymapExampleActionsExist(t *testing.T) {
 			continue
 		}
 		if !known[name] {
-			t.Errorf("the README's keys.json example names %q, which is not an action", name)
+			t.Errorf("CONFIGURING.md's keys.json example names %q, which is not an action", name)
 		}
 	}
 }
@@ -202,7 +202,7 @@ func TestRoadmapDoesNotPromiseWhatShipped(t *testing.T) {
 	// A roadmap that still lists a delivered feature is worse than no
 	// roadmap. These are the items this round closed; each names a symbol
 	// that now exists, so the check is against the code, not a date.
-	roadmap := readDoc(t, "ROADMAP.md")
+	roadmap := readDoc(t, "docs/ROADMAP.md")
 	pending := roadmap[strings.Index(roadmap, "## Next"):]
 
 	shipped := map[string]string{
@@ -291,7 +291,7 @@ var docPathsNotExpectedToExist = map[string]bool{
 // points at moved.
 func TestDocsOnlyNameFilesThatExist(t *testing.T) {
 	checked := 0
-	for _, name := range []string{"README.md", "DESIGN.md", "REFACTOR.md", "ROADMAP.md"} {
+	for _, name := range []string{"README.md", "docs/CONFIGURING.md", "docs/DESIGN.md", "docs/REFACTOR.md", "docs/ROADMAP.md"} {
 		doc := readDoc(t, name)
 		seen := map[string]bool{}
 		for _, m := range docPathRe.FindAllStringSubmatch(doc, -1) {
@@ -313,13 +313,13 @@ func TestDocsOnlyNameFilesThatExist(t *testing.T) {
 	}
 }
 
-// TestReadmeNamesEveryAction pins the README's action-name table to the
+// TestReadmeNamesEveryAction pins the CONFIGURING.md's action-name table to the
 // keymap. keys.json is keyed by these names, and the hotkey panel shows chords
 // and help text but not the names, so this table is the only place a user can
 // learn what to write — the README once pointed at the panel for them, which
 // never listed a single one.
 func TestReadmeNamesEveryAction(t *testing.T) {
-	readme := readDoc(t, "README.md")
+	readme := readDoc(t, "docs/CONFIGURING.md")
 	// Rows of three or more cells whose first cell is one backticked
 	// action-shaped token: `cross-profile-copy` | ... | ... |
 	rows := regexp.MustCompile("(?m)^\\| `([a-z][a-z0-9-]*)` \\|[^\\n]*\\|[^\\n]*\\|$").FindAllStringSubmatch(readme, -1)
@@ -342,7 +342,7 @@ func TestReadmeNamesEveryAction(t *testing.T) {
 	}
 	sort.Strings(missing)
 	if len(missing) > 0 {
-		t.Errorf("README's action-name table is missing %v", missing)
+		t.Errorf("CONFIGURING.md's action-name table is missing %v", missing)
 	}
 
 	var unknown []string
@@ -353,6 +353,6 @@ func TestReadmeNamesEveryAction(t *testing.T) {
 	}
 	sort.Strings(unknown)
 	if len(unknown) > 0 {
-		t.Errorf("README's action-name table lists names the keymap does not have: %v", unknown)
+		t.Errorf("CONFIGURING.md's action-name table lists names the keymap does not have: %v", unknown)
 	}
 }

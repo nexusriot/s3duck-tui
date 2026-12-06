@@ -2,7 +2,7 @@
 #
 # Cross-build targets + Debian packaging.
 #
-# Supported build types (see README: "Linux, FreeBSD and macOS / Windows
+# Supported build types (see docs/DESIGN.md: "Linux, FreeBSD and macOS / Windows
 # builds, statically linkable"):
 #
 #   x86_64            linux/amd64            (default toolchain, may link libc)

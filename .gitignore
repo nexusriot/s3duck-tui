@@ -45,3 +45,4 @@ coverage.out
 # macOS writes these into any directory it browses, and this project ships
 # darwin builds.
 .DS_Store
+.serena/

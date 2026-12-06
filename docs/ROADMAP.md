@@ -1,7 +1,7 @@
 # S3Duck-TUI — Roadmap
 
 Feature candidates, ordered by value against effort. Sizes: `[S]`mall / `[M]`edium / `[L]`arge.
-Known constraints live in [DESIGN.md](DESIGN.md); user-facing docs in [README.md](README.md).
+Known constraints live in [DESIGN.md](DESIGN.md); user-facing docs in [README.md](../README.md) and [CONFIGURING.md](CONFIGURING.md).
 
 ## Delivered in this round
 
