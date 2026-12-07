@@ -181,12 +181,19 @@ func undeleteConfirmText(ts []model.DeletedObject) string {
 func (c *Controller) runUndelete(mdl *model.Model, bucket *model.Object, ts []model.DeletedObject) {
 	go func() {
 		res := newOpResult("Undelete")
-		for _, d := range ts {
-			if err := mdl.Undelete(context.Background(), bucket, d); err != nil {
-				res.fail(retryItem{label: d.Key}, err)
-				continue
-			}
+		restored, failures, err := mdl.UndeleteMany(context.Background(), bucket, ts)
+		for i := 0; i < restored; i++ {
 			res.ok()
+		}
+		for _, f := range failures {
+			res.fail(retryItem{label: f.Key}, f.Err)
+		}
+		if err != nil {
+			// A whole batch failed: what was not restored nor reported is
+			// failed too, so the count the user sees adds up.
+			for i := restored + len(failures); i < len(ts); i++ {
+				res.fail(retryItem{label: "(not attempted)"}, err)
+			}
 		}
 		c.logActivity("Undelete in %s: %d restored, %d failed", *bucket.Key, res.okCount, len(res.failures))
 		if len(res.failures) > 0 {

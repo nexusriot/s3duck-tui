@@ -2,9 +2,11 @@ package model
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -113,5 +115,133 @@ func TestMetadataSaveOfLargeObjectUsesCurrentSize(t *testing.T) {
 	}
 	if created == nil || created.Header.Get("Content-Type") != "text/plain" || created.Header.Get("x-amz-meta-k") != "v" {
 		t.Errorf("multipart create did not carry the edited metadata: %v", created)
+	}
+}
+
+// A bulk storage-class run HEADs each object to see whether it needs the
+// change at all; the copy then reuses that HEAD. It used to ask again, so
+// every key cost two HEADs and a COPY.
+func TestSetStorageClassFromReusesTheCallersHead(t *testing.T) {
+	var heads, copies int
+	var sse, class string
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead:
+			heads++
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+			copies++
+			sse = r.Header.Get("x-amz-server-side-encryption")
+			class = r.Header.Get("x-amz-storage-class")
+			_, _ = w.Write([]byte(`<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	m := fakeModel(t, f, false)
+
+	head := ObjectMeta{Size: 7, SSE: "AES256"}
+	if err := m.SetStorageClassFrom(context.Background(), BucketObject("b"), "k", "STANDARD_IA", head); err != nil {
+		t.Fatal(err)
+	}
+	if heads != 0 || copies != 1 {
+		t.Errorf("sent %d HEAD and %d COPY, want 0 and 1", heads, copies)
+	}
+	if class != "STANDARD_IA" {
+		t.Errorf("storage class header = %q", class)
+	}
+	if sse != "AES256" {
+		t.Errorf("the object's own encryption was not carried over: header %q", sse)
+	}
+
+	if err := m.SetStorageClassFrom(context.Background(), BucketObject("b"), "dir/", "STANDARD_IA", head); err == nil {
+		t.Error("a folder key was accepted")
+	}
+	if err := m.SetStorageClassFrom(context.Background(), BucketObject("b"), "k", "", head); err == nil {
+		t.Error("an empty class was accepted")
+	}
+}
+
+// Reusing the caller's HEAD must not reintroduce the stale-size truncation:
+// above the multipart threshold the source is read again and ranges are
+// planned from what it is now.
+func TestSetStorageClassFromStillRereadsBeforeAMultipartCopy(t *testing.T) {
+	shrinkCopyLimits(t)
+	sv, f := newStaleCopyServer(t, 20<<20)
+	m := fakeModel(t, f, false)
+
+	stale := ObjectMeta{Size: 12 << 20} // the caller's HEAD, an hour old
+	if err := m.SetStorageClassFrom(context.Background(), BucketObject("b"), "k", "STANDARD_IA", stale); err != nil {
+		t.Fatal(err)
+	}
+	if !sv.completed || len(sv.ranges) != 4 {
+		t.Fatalf("completed=%v ranges=%v, want a 4-part copy of the 20 MiB object", sv.completed, sv.ranges)
+	}
+	heads := 0
+	for _, r := range f.requests() {
+		if r.Method == http.MethodHead {
+			heads++
+		}
+	}
+	if heads != 1 {
+		t.Errorf("%d HEADs, want exactly the one that re-reads the source", heads)
+	}
+}
+
+// Moving N files costs N copies and one batched delete, deletes only what
+// copied, and reports a failed copy against its own key.
+func TestMoveFilesEachBatchesTheDeletes(t *testing.T) {
+	var mu sync.Mutex
+	var copies, deleteBatches int
+	var deleted []string
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "3")
+		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+			copies++
+			if strings.HasSuffix(r.URL.Path, "/trash/k07") {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>no</Message></Error>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>`))
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			deleteBatches++
+			var d deleteBody
+			_ = xml.NewDecoder(r.Body).Decode(&d)
+			for _, o := range d.Objects {
+				deleted = append(deleted, o.Key)
+			}
+			_, _ = w.Write([]byte(`<DeleteResult></DeleteResult>`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	m := fakeModel(t, f, false)
+
+	var moves []FileMove
+	for i := 0; i < 25; i++ {
+		moves = append(moves, FileMove{Src: fmt.Sprintf("k%02d", i), Dst: fmt.Sprintf("trash/k%02d", i)})
+	}
+	errs := m.MoveFilesEach(context.Background(), BucketObject("b"), moves)
+
+	if copies != 25 || deleteBatches != 1 {
+		t.Errorf("%d copies and %d DeleteObjects, want 25 and 1", copies, deleteBatches)
+	}
+	if len(errs) != 1 || errs["k07"] == nil {
+		t.Fatalf("errors = %v, want only k07", errs)
+	}
+	if len(deleted) != 24 {
+		t.Errorf("%d sources deleted, want the 24 that copied", len(deleted))
+	}
+	for _, k := range deleted {
+		if k == "k07" {
+			t.Error("k07's copy failed, yet its source was deleted")
+		}
 	}
 }

@@ -224,8 +224,15 @@ func (v VerifyResult) String() string {
 // A multipart object with no additional checksum is reported honestly as
 // unverifiable rather than being compared against a hash that could never
 // match: that false alarm is worse than no answer.
+//
+// The object is read with one HEAD (headChecksum), which answers for the common
+// cases — single-part objects and whole-object checksums — and only goes on to
+// GetObjectAttributes when that leaves nothing to compare. ObjectChecksum
+// asked GetObjectAttributes first and then, for a single-part object, a HEAD
+// as well: two requests per file, which a verified download of a folder paid
+// for every file in it.
 func (m *Model) VerifyLocalFile(ctx context.Context, bucket *Object, key, localPath string) (VerifyResult, error) {
-	ci, err := m.ObjectChecksum(ctx, bucket, key)
+	ci, err := m.headChecksum(ctx, bucket, key)
 	if err != nil {
 		return VerifyResult{}, err
 	}

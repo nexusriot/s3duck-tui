@@ -217,6 +217,24 @@ type regionCache struct {
 	pinned string
 }
 
+// cachedRegion returns the region RefreshClient or an earlier lookup recorded
+// for the bucket, without a request.
+func (m *Model) cachedRegion(bucket string) (string, bool) {
+	rc := m.regionCache()
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	r, ok := rc.byName[bucket]
+	return r, ok && r != ""
+}
+
+// rememberRegion records a bucket's region for cachedRegion and RefreshClient.
+func (m *Model) rememberRegion(bucket, region string) {
+	rc := m.regionCache()
+	rc.mu.Lock()
+	rc.byName[bucket] = region
+	rc.mu.Unlock()
+}
+
 func (m *Model) regionCache() *regionCache {
 	if m.regions == nil {
 		m.regions = &regionCache{byName: map[string]string{}}
@@ -1852,6 +1870,60 @@ func (m *Model) MoveKeys(
 		return len(copied), fmt.Errorf("copied ok, but failed to delete source: %w", err)
 	}
 	return len(copied), nil
+}
+
+// FileMove names one object to move within a bucket.
+type FileMove struct{ Src, Dst string }
+
+// MoveFilesEach moves single objects inside one bucket and reports per source
+// key: the result holds an error for each key that did not move, and nothing
+// for those that did. The copies run folderCopyWorkers at a time and the
+// sources of the ones that copied are removed in DeleteObjects batches of 1000,
+// so N files cost N copies and ceil(N/1000) deletes where moving them one by
+// one costs N copies and N deletes, strictly in sequence — what a safe-delete
+// of a marked selection used to pay. Only what was copied is deleted, and a
+// source whose copy failed stays where it is.
+func (m *Model) MoveFilesEach(ctx context.Context, bucket *Object, moves []FileMove) map[string]error {
+	errs := map[string]error{}
+	if bucket == nil || bucket.Key == nil {
+		for _, mv := range moves {
+			errs[mv.Src] = fmt.Errorf("bucket is nil")
+		}
+		return errs
+	}
+	var (
+		mu     sync.Mutex
+		copied []string
+		wg     sync.WaitGroup
+	)
+	sem := make(chan struct{}, folderCopyWorkers)
+	for _, mv := range moves {
+		if ctx.Err() != nil {
+			mu.Lock()
+			errs[mv.Src] = ctx.Err()
+			mu.Unlock()
+			continue
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(mv FileMove) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			err := m.CopyObject(ctx, bucket, bucket, mv.Src, mv.Dst)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs[mv.Src] = err
+				return
+			}
+			copied = append(copied, mv.Src)
+		}(mv)
+	}
+	wg.Wait()
+	for k, err := range m.DeleteKeysEach(ctx, bucket, copied) {
+		errs[k] = fmt.Errorf("copied ok, but failed to delete source: %w", err)
+	}
+	return errs
 }
 
 // downloadResumable is DownloadTarget for an object big enough to resume:

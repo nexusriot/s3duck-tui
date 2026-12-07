@@ -267,6 +267,59 @@ func TestUndeleteRemovesOnlyTheMarker(t *testing.T) {
 	}
 }
 
+// Restoring N deleted keys costs ceil(N/1000) requests, not N: each marker is
+// removed by version ID inside a DeleteObjects batch. A key with no marker id
+// is reported rather than sent, and one the service refuses does not stop the
+// rest.
+func TestUndeleteManyBatches(t *testing.T) {
+	const n = 2500
+	ds := make([]DeletedObject, 0, n+1)
+	for i := 0; i < n; i++ {
+		ds = append(ds, DeletedObject{Key: fmt.Sprintf("k/%05d", i), MarkerID: fmt.Sprintf("m%d", i)})
+	}
+	ds = append(ds, DeletedObject{Key: "no-marker"})
+
+	vs := &versionsServer{failVersion: "m7"}
+	f := newFakeS3(t, vs.handler(t, nil, 1000))
+	restored, failures, err := fakeModel(t, f, false).UndeleteMany(context.Background(), BucketObject("b"), ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs.deletes) != 3 || len(vs.deletes[0].Objects) != 1000 || len(vs.deletes[2].Objects) != 500 {
+		sizes := []int{}
+		for _, d := range vs.deletes {
+			sizes = append(sizes, len(d.Objects))
+		}
+		t.Fatalf("DeleteObjects batches = %v, want [1000 1000 500]", sizes)
+	}
+	for _, d := range vs.deletes {
+		for _, o := range d.Objects {
+			if o.VersionID == "" {
+				t.Fatalf("%s sent without a marker id: it would write a new marker", o.Key)
+			}
+		}
+	}
+	if restored != n-1 {
+		t.Errorf("restored = %d, want %d", restored, n-1)
+	}
+	if len(failures) != 2 {
+		t.Fatalf("failures = %+v, want the refused key and the marker-less one", failures)
+	}
+	got := map[string]bool{failures[0].Key: true, failures[1].Key: true}
+	if !got["no-marker"] || !got["k/00007"] {
+		t.Errorf("failed keys = %v", got)
+	}
+}
+
+func TestUndeleteManyEmptySendsNothing(t *testing.T) {
+	vs := &versionsServer{}
+	f := newFakeS3(t, vs.handler(t, nil, 10))
+	restored, failures, err := fakeModel(t, f, false).UndeleteMany(context.Background(), BucketObject("b"), nil)
+	if err != nil || restored != 0 || len(failures) != 0 || len(f.requests()) != 0 {
+		t.Errorf("restored=%d failures=%v err=%v requests=%d", restored, failures, err, len(f.requests()))
+	}
+}
+
 func TestIsAccessDenied(t *testing.T) {
 	f := newFakeS3(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)

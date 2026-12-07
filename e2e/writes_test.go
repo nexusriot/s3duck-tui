@@ -346,3 +346,56 @@ func TestDeleteMarkedFilesAndAFolder(t *testing.T) {
 
 	s.expect("", map[string]string{"keep.txt": "k"})
 }
+
+// Safe delete of a marked selection — several files, one already in the trash,
+// and a folder — moves each file under the trash with its content, spares what
+// was not marked, and really deletes what was already trashed. The files go
+// through one batched path rather than a copy and a delete request each, so
+// this is the end-to-end check that the batch keeps every key's identity.
+func TestSafeDeleteOfMarkedFilesKeepsTheirContent(t *testing.T) {
+	s := newStore(t)
+	s.put("a.txt", "alpha")
+	s.put("b c.txt", "bravo")
+	s.put("d+e.txt", "delta")
+	s.put("keep.txt", "keep")
+	s.put("dir/x.txt", "xray")
+	h := newHome(t)
+	p := h.profile(s.name, "")
+	p.Trash = true
+	h.writeProfiles(p)
+
+	u := startTUI(t, h)
+	u.openProfile(s.name, "")
+	u.waitFor("a.txt", "keep.txt", "dir/")
+	for _, k := range []string{"a.txt", "b c.txt", "d+e.txt", "dir/"} {
+		u.highlight(k)
+		u.press("Space")
+	}
+	u.press("DC")
+	u.waitFor("Delete 4 item(s)?")
+	u.press("Enter") // OK
+	u.waitFor("Delete complete.")
+	u.press("Enter")
+
+	if got := s.keys(""); len(got) != 5 {
+		// keep.txt plus the four trashed objects (3 files and the folder's one).
+		t.Fatalf("bucket holds %v, want keep.txt and 4 trashed objects", got)
+	}
+	if body, ok := s.get("keep.txt"); !ok || body != "keep" {
+		t.Errorf("keep.txt = %q, %v; it was not marked", body, ok)
+	}
+	want := map[string]string{"a.txt": "alpha", "b c.txt": "bravo", "d+e.txt": "delta", "dir/x.txt": "xray"}
+	found := map[string]string{}
+	for _, k := range s.keys(".s3duck-trash/") {
+		rest := strings.TrimPrefix(k, ".s3duck-trash/")
+		orig := rest[strings.Index(rest, "/")+1:]
+		if body, ok := s.get(k); ok {
+			found[orig] = body
+		}
+	}
+	for k, body := range want {
+		if found[k] != body {
+			t.Errorf("trash copy of %q = %q, want %q (trash: %v)", k, found[k], body, found)
+		}
+	}
+}

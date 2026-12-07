@@ -245,6 +245,31 @@ func (m *Model) SetStorageClass(ctx context.Context, bucket *Object, key, class 
 	})
 }
 
+// SetStorageClassFrom is SetStorageClass for a caller that has just read the
+// object's HEAD (a bulk run checks the class first): the copy reuses it
+// instead of asking again, so a key costs HEAD + COPY rather than 2×HEAD +
+// COPY. The object is still re-read before a multipart copy is planned.
+func (m *Model) SetStorageClassFrom(ctx context.Context, bucket *Object, key, class string, head ObjectMeta) error {
+	if bucket == nil || bucket.Key == nil {
+		return fmt.Errorf("bucket is nil")
+	}
+	if key == "" || strings.HasSuffix(key, "/") {
+		return fmt.Errorf("not a file key: %q", key)
+	}
+	if class == "" {
+		return fmt.Errorf("storage class is empty")
+	}
+	return m.runCopy(ctx, copySpec{
+		srcBucket:    *bucket.Key,
+		srcKey:       key,
+		dstBucket:    *bucket.Key,
+		dstKey:       key,
+		srcSize:      SizeUnknown,
+		storageClass: class,
+		srcHead:      &head,
+	})
+}
+
 // RestoreObject asks S3 to make an archived object temporarily readable for
 // days days. tier is Expedited / Standard / Bulk; empty means Standard.
 func (m *Model) RestoreObject(ctx context.Context, bucket *Object, key string, days int32, tier string) error {

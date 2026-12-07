@@ -112,6 +112,11 @@ type copySpec struct {
 	// to the copy — which means STANDARD, since that is what a CopyObject
 	// without an explicit class produces.
 	storageClass string
+	// srcHead is a HEAD of the source the caller made a moment ago. It stands
+	// in for the one runCopy would make for a small object (it carries the
+	// encryption a same-bucket copy inherits); the multipart path still reads
+	// the source itself, because it plans byte ranges from the size.
+	srcHead *ObjectMeta
 }
 
 // copySourceValue is the x-amz-copy-source header for this spec.
@@ -128,7 +133,9 @@ func (m *Model) runCopy(ctx context.Context, sp copySpec) error {
 	size := sp.srcSize
 	var head *ObjectMeta
 
-	if size == SizeUnknown {
+	if size == SizeUnknown && sp.srcHead != nil {
+		head, size = sp.srcHead, sp.srcHead.Size
+	} else if size == SizeUnknown {
 		h, err := m.headForCopy(ctx, sp)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", sp.srcKey, err)
@@ -147,7 +154,7 @@ func (m *Model) runCopy(ctx context.Context, sp copySpec) error {
 	// missing: a move then deleted the whole source, and a metadata save
 	// truncated the object in place. So this path always reads the source
 	// itself and plans from that size.
-	if head == nil {
+	if head == nil || head == sp.srcHead {
 		h, err := m.headForCopy(ctx, sp)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", sp.srcKey, err)

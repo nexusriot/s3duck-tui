@@ -62,11 +62,12 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 2
 	}
+	signalStatus := c.QuitOnSignal()
 	if err := c.Run(); err != nil {
 		// Run returns only once the tview loop has stopped, so the terminal is
 		// ours again and writing to stderr can't corrupt the display.
 		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
 	}
-	return 0
+	return signalStatus()
 }

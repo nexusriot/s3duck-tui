@@ -129,3 +129,41 @@ func TestIntegrationDeleteVersionedBucket(t *testing.T) {
 
 // uniqueSuffix keeps bucket names from colliding across runs.
 func uniqueSuffix() string { return strconv.FormatInt(time.Now().UnixNano()%1e9, 36) }
+
+// A whole folder of deleted files comes back through UndeleteMany, only the
+// markers go, and a key whose version beneath is older keeps that version.
+func TestIntegrationUndeleteMany(t *testing.T) {
+	m := testModel(t)
+	ctx := context.Background()
+	b := versionedBucket(t, m, "s3duck-it-undelmany")
+
+	for _, k := range []string{"d/a.txt", "d/b with space.txt", "d/日本.txt"} {
+		putObject(t, m, b, k, "old-"+k)
+		putObject(t, m, b, k, "new-"+k)
+		k := k
+		if err := m.Delete(ctx, &k, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	found, _, err := m.FindDeleted(ctx, b, "d/", 0, nil)
+	if err != nil || len(found) != 3 {
+		t.Fatalf("FindDeleted = %+v, %v", found, err)
+	}
+	restored, failures, err := m.UndeleteMany(ctx, b, found)
+	if err != nil || len(failures) != 0 || restored != 3 {
+		t.Fatalf("UndeleteMany: restored=%d failures=%v err=%v", restored, failures, err)
+	}
+	for _, k := range []string{"d/a.txt", "d/b with space.txt", "d/日本.txt"} {
+		c, err := m.GetObjectContent(ctx, b, k, 100)
+		if err != nil || string(c.Data) != "new-"+k {
+			t.Errorf("%s after undelete: %q, %v", k, c.Data, err)
+		}
+	}
+	if v, mk := countVersions(t, m, b, "d/"); v != 6 || mk != 0 {
+		t.Errorf("%d version(s), %d marker(s); want all 6 versions kept and no markers", v, mk)
+	}
+	// Nothing is left to undelete.
+	if again, _, _ := m.FindDeleted(ctx, b, "d/", 0, nil); len(again) != 0 {
+		t.Errorf("still deleted: %+v", again)
+	}
+}

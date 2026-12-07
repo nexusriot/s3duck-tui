@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -171,4 +172,62 @@ func TestSummarizeCORSWebsiteReplicationNotificationsLogging(t *testing.T) {
 	if l := summarizeLogging(nil); l.State != ConfigUnset || l.Value != "off" {
 		t.Errorf("logging off: %+v", l)
 	}
+}
+
+// The dashboard is reopened after every tag or versioning edit and on r, and
+// each open used to send GetBucketLocation again although entering the bucket
+// had already resolved its region. One lookup per bucket for the life of the
+// Model, whichever of RefreshClient and BucketConfig gets there first.
+func TestBucketConfigReusesTheCachedRegion(t *testing.T) {
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("location") {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound) // every config section: "not set"
+	})
+	locations := func() int {
+		n := 0
+		for _, r := range f.requests() {
+			if r.URL.Query().Has("location") {
+				n++
+			}
+		}
+		return n
+	}
+	name := "bkt"
+	bucket := BucketObject(name)
+
+	t.Run("after entering the bucket", func(t *testing.T) {
+		m := fakeModel(t, f, false)
+		before := locations()
+		if err := m.RefreshClient(&name); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			info, err := m.BucketConfig(context.Background(), bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Region != "eu-west-1" {
+				t.Fatalf("region = %q, want eu-west-1", info.Region)
+			}
+		}
+		if n := locations() - before; n != 1 {
+			t.Errorf("GetBucketLocation sent %d times, want 1 (RefreshClient's)", n)
+		}
+	})
+
+	t.Run("dashboard first", func(t *testing.T) {
+		m := fakeModel(t, f, false)
+		before := locations()
+		for i := 0; i < 3; i++ {
+			if _, err := m.BucketConfig(context.Background(), bucket); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := locations() - before; n != 1 {
+			t.Errorf("GetBucketLocation sent %d times, want 1", n)
+		}
+	})
 }

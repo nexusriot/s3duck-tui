@@ -151,8 +151,16 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 	}
 
 	run(func() {
+		// Entering the bucket already resolved its region (RefreshClient
+		// caches it), so the dashboard — opened, reloaded after every edit
+		// and on r — asks the server only when nothing has.
+		if loc, ok := m.cachedRegion(*bucket.Key); ok {
+			info.Region = loc
+			return
+		}
 		if loc, err := m.GetBucketLocation(bucket.Key); err == nil && loc != nil && *loc != "" {
 			info.Region = *loc
+			m.rememberRegion(*bucket.Key, *loc)
 		}
 	})
 	run(func() {

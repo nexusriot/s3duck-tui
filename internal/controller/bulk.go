@@ -194,7 +194,7 @@ func (c *Controller) bulkStorageClass() {
 					if storageClassOf(meta) == class {
 						return ops.ErrUnchanged
 					}
-					return mdl.SetStorageClass(ctx, bucket, key, class)
+					return mdl.SetStorageClassFrom(ctx, bucket, key, class, meta)
 				},
 			})
 		})

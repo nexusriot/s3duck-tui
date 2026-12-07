@@ -193,6 +193,19 @@ func (c *Controller) pickCrossDestination(items []copyMoveItem, src *model.Model
 	}()
 }
 
+// removeSourceMarkers deletes the folder markers of a moved folder, in
+// DeleteObjects batches. DeleteKey is the wrong call for them: it refuses any
+// key ending in "/" — the guard that keeps a sync delete from turning into a
+// recursive prefix delete — so removing markers with it failed on every one,
+// the error was dropped, and a moved folder left its empty-folder markers
+// behind on the source.
+func removeSourceMarkers(ctx context.Context, src *model.Model, bucket *model.Object, markers []string) error {
+	if len(markers) == 0 {
+		return nil
+	}
+	return src.DeleteKeys(ctx, bucket, markers)
+}
+
 // runCrossCopy expands folders into concrete objects, then streams every
 // object through this process as a cancellable, backgroundable transfer job.
 // A copy never modifies the source. A move (between panes on different
@@ -410,8 +423,8 @@ func (c *Controller) runCrossCopy(items []copyMoveItem, src *model.Model, srcBuc
 		}
 
 		if isMove && !canceled && len(failed) == 0 {
-			for _, k := range markers {
-				_ = src.DeleteKey(context.Background(), k, srcBucket)
+			if err := removeSourceMarkers(context.Background(), src, srcBucket, markers); err != nil {
+				failed = append(failed, fmt.Sprintf("folder markers: copied, but not removed from the source: %v", err))
 			}
 		}
 		verb := "copy"

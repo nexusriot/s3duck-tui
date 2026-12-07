@@ -62,6 +62,61 @@ func TestMoveBetweenPanesOnTwoProfiles(t *testing.T) {
 	}
 }
 
+// Moving a folder to another profile leaves nothing of it behind: its objects
+// and its empty-folder markers both leave the source. The markers used to be
+// removed with a call that refuses keys ending in "/", and its error was
+// dropped, so every emptied subfolder survived on the source.
+func TestCrossProfileMoveOfAFolderRemovesItsMarkers(t *testing.T) {
+	src := newStore(t)
+	src.put("root/tree/a.txt", "alpha")
+	src.put("root/tree/sub/b.txt", "bravo")
+	src.put("root/tree/empty/", "")
+	src.put("root/keep.txt", "k")
+	dst := newStore(t)
+	dst.put("archive/.keep", "")
+	h := newHome(t)
+	a := h.profile(src.name, "root/")
+	a.Name = "prof-a"
+	b := h.profile(dst.name, "archive/")
+	b.Name = "prof-b"
+	h.writeProfiles(a, b)
+
+	u := startTUIWith(t, h, noClipboard)
+	u.waitFor("(profiles)", "prof-a", "prof-b")
+	u.press("Enter")
+	u.waitFor("(" + src.name + ")/root/")
+	u.typeText(",")
+	u.typeText("o")
+	u.waitFor("Open a profile in the other pane")
+	u.press("Enter", "Down", "Enter")
+	u.press("Tab", "Enter")
+	u.waitFor("prof-b:(" + dst.name + ")/archive/")
+	u.press("Tab")
+	u.waitFor("prof-a @")
+	u.waitFor("tree/", "keep.txt")
+	u.press("Down") // past ".." onto tree/, which sorts before keep.txt
+	u.press("Space")
+	u.waitFor("Selected: 1")
+	u.press("C-t")
+	u.waitFor("Move 1 item(s) to prof-b:")
+	u.press("Enter")
+	u.waitFor("Cross-profile move complete.")
+	u.press("Enter")
+
+	if got, ok := dst.get("archive/tree/a.txt"); !ok || got != "alpha" {
+		t.Errorf("destination archive/tree/a.txt = %q (exists %v)", got, ok)
+	}
+	if got, ok := dst.get("archive/tree/sub/b.txt"); !ok || got != "bravo" {
+		t.Errorf("destination archive/tree/sub/b.txt = %q (exists %v)", got, ok)
+	}
+	if left := src.keys("root/tree/"); len(left) != 0 {
+		t.Errorf("the moved folder left %v on the source", left)
+	}
+	if _, ok := src.get("root/keep.txt"); !ok {
+		t.Error("an unmarked object went too")
+	}
+}
+
 // = with the panes on two profiles compares each side through its own
 // account. A same-named bucket on one client would have compared a folder
 // with itself — or with nothing.

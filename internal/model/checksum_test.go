@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,5 +124,77 @@ func TestIsMultipartETag(t *testing.T) {
 	}
 	if isMultipartETag("900150983cd24fb0d6963f7d28e17f72") {
 		t.Error("a plain MD5 is not multipart")
+	}
+}
+
+// verifyServer answers HEAD (and, if the code asks, GetObjectAttributes) for
+// one object, counting each.
+func verifyServer(t *testing.T, head http.Header, attrs *int) *fakeS3 {
+	return newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead:
+			for k, v := range head {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Query().Has("attributes"):
+			*attrs++
+			w.WriteHeader(http.StatusNotImplemented)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+}
+
+// Verifying a download costs one HEAD per file in the common cases. It used to
+// be GetObjectAttributes and then a second HEAD for the encryption, so a
+// verified folder download paid two requests per file.
+func TestVerifyLocalFileIsOneHeadForASinglePartObject(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(local, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// md5("hello")
+	const etag = `"5d41402abc4b2a76b9719d911017c592"`
+	attrs := 0
+	h := http.Header{"Etag": {etag}, "Content-Length": {"5"}}
+	f := verifyServer(t, h, &attrs)
+	m := fakeModel(t, f, false)
+
+	res, err := m.VerifyLocalFile(context.Background(), BucketObject("b"), "f.txt", local)
+	if err != nil || !res.Verified {
+		t.Fatalf("verify = %+v, %v; want verified", res, err)
+	}
+	if n := len(f.requests()); n != 1 || attrs != 0 {
+		t.Errorf("%d request(s), %d GetObjectAttributes; want a single HEAD", n, attrs)
+	}
+
+	if err := os.WriteFile(local, []byte("HELLO"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := m.VerifyLocalFile(context.Background(), BucketObject("b"), "f.txt", local); !res.Mismatch || res.Verified {
+		t.Errorf("tampered file: %+v, want a mismatch", res)
+	}
+}
+
+// An SSE-KMS object's ETag is not an MD5, so one HEAD must still be enough to
+// refuse the comparison rather than call every intact file a MISMATCH.
+func TestVerifyLocalFileDoesNotAccuseAKMSObject(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "f.txt")
+	if err := os.WriteFile(local, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attrs := 0
+	h := http.Header{
+		"Etag":                         {`"0123456789abcdef0123456789abcdef"`},
+		"Content-Length":               {"5"},
+		"X-Amz-Server-Side-Encryption": {"aws:kms"},
+	}
+	f := verifyServer(t, h, &attrs)
+	res, err := fakeModel(t, f, false).VerifyLocalFile(context.Background(), BucketObject("b"), "f.txt", local)
+	if err != nil || res.Mismatch || res.Verified || res.Reason == "" {
+		t.Errorf("verify = %+v, %v; want an unverifiable result with a reason", res, err)
 	}
 }

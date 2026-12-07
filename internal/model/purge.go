@@ -328,3 +328,32 @@ func (m *Model) Undelete(ctx context.Context, bucket *Object, d DeletedObject) e
 	}
 	return m.DeleteVersion(ctx, bucket, d.Key, d.MarkerID)
 }
+
+// UndeleteMany removes the delete markers of ds in DeleteObjects batches of
+// 1000 — one request per thousand keys where Undelete in a loop costs one
+// each, which is what restoring a folder of deleted files would otherwise
+// pay, one WAN round trip at a time. Like Undelete only the marker goes. It
+// keeps going past per-key failures and returns them (a deleted object with
+// no marker id is reported, not sent); err is for a batch that failed as a
+// whole.
+func (m *Model) UndeleteMany(ctx context.Context, bucket *Object, ds []DeletedObject) (restored int, failures []DeleteFailure, err error) {
+	refs := make([]VersionRef, 0, len(ds))
+	for _, d := range ds {
+		if d.MarkerID == "" {
+			failures = append(failures, DeleteFailure{Key: d.Key, Err: fmt.Errorf("%s has no delete marker to remove", d.Key)})
+			continue
+		}
+		refs = append(refs, VersionRef{Key: d.Key, VersionID: d.MarkerID, IsDeleteMark: true})
+	}
+	n, vf, err := m.DeleteVersions(ctx, bucket, refs)
+	for _, f := range vf {
+		failures = append(failures, DeleteFailure{Key: f.Ref.Key, Err: f.Err})
+	}
+	return n, failures, err
+}
+
+// DeleteFailure is one key an UndeleteMany could not restore.
+type DeleteFailure struct {
+	Key string
+	Err error
+}

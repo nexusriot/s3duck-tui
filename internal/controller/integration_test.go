@@ -480,3 +480,37 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// A cross-profile move of a folder removes the folder's markers from the
+// source once its objects are across. It used to call DeleteKey on them, which
+// refuses any key ending in "/", and drop the error: every marker stayed, so a
+// moved folder left its empty subfolders behind on the source.
+func TestIntegrationRemoveSourceMarkers(t *testing.T) {
+	m := itModel(t)
+	ctx := context.Background()
+	bucket := itBucket(t, m, "s3duck-it-markers")
+
+	itPut(t, m, bucket, "moved/", "")
+	itPut(t, m, bucket, "moved/empty/", "")
+	itPut(t, m, bucket, "moved/deep/er/", "")
+	itPut(t, m, bucket, "moved-sibling/keep.txt", "k")
+
+	// The refusal that made the old call a no-op.
+	if err := m.DeleteKey(ctx, "moved/empty/", bucket); err == nil {
+		t.Fatal("DeleteKey accepted a folder marker; removeSourceMarkers can rely on it again")
+	}
+
+	markers := []string{"moved/", "moved/empty/", "moved/deep/er/"}
+	if err := removeSourceMarkers(ctx, m, bucket, markers); err != nil {
+		t.Fatalf("removeSourceMarkers: %v", err)
+	}
+	if got := itKeys(t, m, bucket, "moved/"); len(got) != 0 {
+		t.Errorf("markers left on the source: %v", got)
+	}
+	if got := itKeys(t, m, bucket, "moved-sibling/"); len(got) != 1 {
+		t.Errorf("the sibling folder was touched: %v", got)
+	}
+	if err := removeSourceMarkers(ctx, m, bucket, nil); err != nil {
+		t.Errorf("no markers: %v", err)
+	}
+}

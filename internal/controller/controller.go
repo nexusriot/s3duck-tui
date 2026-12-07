@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -190,6 +193,10 @@ type Controller struct {
 	// quitting is set while the quit-with-transfers question or its cleanup
 	// is up, so a second Ctrl+Q does not stack another. UI goroutine only.
 	quitting bool
+	// shuttingDown is set once cancelAndQuit has started, whoever asked: a
+	// second signal, or a signal while the quit question is on screen, must
+	// neither be dropped nor start the cleanup twice.
+	shuttingDown bool
 }
 
 // activityEntry is one line in the in-session operation log.
@@ -617,6 +624,46 @@ func (c *Controller) runDelete(targets []deleteTarget, bucket *model.Object) {
 					progress.SetText(fmt.Sprintf("Deleting\n%d files", len(keys)))
 				})
 				errs := mdl.DeleteKeysEach(ctx, bucket, keys)
+				for _, t := range targets {
+					if t.isBucket || t.isFolder {
+						continue
+					}
+					batched[t.key] = true
+					if err, bad := errs[t.key]; bad {
+						res.fail(retryItem{label: t.key, target: t}, err)
+						continue
+					}
+					res.ok()
+					pane.Unselect(t.name)
+				}
+			}
+		}
+
+		// The same for safe delete: marked files are copied into the trash
+		// side by side and their sources removed in one batch, instead of a
+		// copy and a delete request per file, one file at a time. Files
+		// already in the trash go for real, as trashTarget does.
+		if trash != "" {
+			var moves []model.FileMove
+			var purge []string
+			stamp := trashStamp(time.Now())
+			for _, t := range targets {
+				switch {
+				case t.isBucket || t.isFolder:
+				case isTrashed(trash, t.key):
+					purge = append(purge, t.key)
+				default:
+					moves = append(moves, model.FileMove{Src: t.key, Dst: trashKeyFor(trash, stamp, t.key)})
+				}
+			}
+			if len(moves)+len(purge) > 1 {
+				c.shell.Do(func() {
+					progress.SetText(fmt.Sprintf("Deleting\n%d files", len(moves)+len(purge)))
+				})
+				errs := mdl.MoveFilesEach(ctx, bucket, moves)
+				for k, err := range mdl.DeleteKeysEach(ctx, bucket, purge) {
+					errs[k] = err
+				}
 				for _, t := range targets {
 					if t.isBucket || t.isFolder {
 						continue
@@ -1380,6 +1427,58 @@ func (c *Controller) Up() {
 	go c.updateList()
 }
 
+// cancelAndQuit cancels every running transfer, waits (bounded) for each to
+// remove its temp file and abort its multipart upload, then stops the app. It
+// must run on the UI goroutine: the panes are saved as the user left them.
+func (c *Controller) cancelAndQuit() {
+	c.quitting = true
+	c.shuttingDown = true
+	c.rememberLocation()
+	c.persistProfiles()
+	cancelled := c.queue.CancelAll()
+	c.pushRaw(tview.NewModal().SetText(fmt.Sprintf("Cancelling %d transfer(s) and cleaning up…", cancelled)))
+	go func() {
+		clean := c.queue.WaitIdle(quitCleanupWait)
+		if clean {
+			c.logActivity("quit: cancelled %d transfer(s)", cancelled)
+		} else {
+			c.logActivity("quit: cancelled %d transfer(s); cleanup did not finish in %s", cancelled, quitCleanupWait)
+		}
+		c.logActivity("session ended")
+		c.view.App.Stop()
+	}()
+}
+
+// QuitOnSignal makes SIGTERM and SIGHUP — `kill`, systemd and `docker stop`,
+// a closed terminal window or a dropped ssh session — end the app the way
+// "Quit anyway" does, instead of killing it under its transfers: every
+// in-flight multipart upload stayed open on the server, billed, and every
+// download left its partial file. Ctrl+C is not here: tview reads it as a key.
+// The returned function reports the shell status of the signal that stopped
+// the app (128 + its number), or 0 if none did.
+func (c *Controller) QuitOnSignal() (exitStatus func() int) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGHUP)
+	var got atomic.Int32
+	go func() {
+		sig := <-ch
+		code := 128
+		if n, ok := sig.(syscall.Signal); ok {
+			code += int(n)
+		}
+		got.Store(int32(code))
+		// A wedged cleanup must not make the signal ineffective.
+		time.AfterFunc(quitCleanupWait+5*time.Second, func() { os.Exit(code) })
+		c.shell.Do(func() {
+			if c.shuttingDown {
+				return
+			}
+			c.cancelAndQuit()
+		})
+	}()
+	return func() int { return int(got.Load()) }
+}
+
 func (c *Controller) Stop() {
 	// Quitting under running transfers used to stop the process under them:
 	// no worker's cleanup ran, so every in-flight download left its
@@ -1399,22 +1498,7 @@ func (c *Controller) Stop() {
 				c.quitting = false
 				return
 			}
-			// Saved now, on the UI goroutine, while the panes are still
-			// what the user was looking at.
-			c.rememberLocation()
-			c.persistProfiles()
-			cancelled := c.queue.CancelAll()
-			c.pushRaw(tview.NewModal().SetText(fmt.Sprintf("Cancelling %d transfer(s) and cleaning up…", cancelled)))
-			go func() {
-				clean := c.queue.WaitIdle(quitCleanupWait)
-				if clean {
-					c.logActivity("quit: cancelled %d transfer(s)", cancelled)
-				} else {
-					c.logActivity("quit: cancelled %d transfer(s); cleanup did not finish in %s", cancelled, quitCleanupWait)
-				}
-				c.logActivity("session ended")
-				c.view.App.Stop()
-			}()
+			c.cancelAndQuit()
 		})
 		lay = c.pushRaw(confirm)
 		return

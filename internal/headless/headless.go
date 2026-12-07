@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strings"
 	"sync"
 	"time"
@@ -285,7 +284,7 @@ func Run(prog, cmd string, args []string, env Env) int {
 		fmt.Fprint(env.Stdout, CommandUsage(prog, cmd))
 		return exitOK
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop, signalled := stopContext()
 	defer stop()
 
 	r := &runner{prog: prog, cmd: cmd, o: o, env: env,
@@ -295,6 +294,9 @@ func Run(prog, cmd string, args []string, env Env) int {
 		// canceled", "upload canceled for …"); say what happened instead.
 		if ctx.Err() != nil {
 			fmt.Fprintf(env.Stderr, "%s %s: interrupted\n", prog, cmd)
+			if code := signalled(); code != 0 {
+				return code
+			}
 			return exitInterrupted
 		}
 		var ue usageErr
