@@ -427,7 +427,9 @@ type deleteTarget struct {
 	isFolder bool
 	objects  int
 	bytes    int64
-	scanErr  error
+	// sized is set when bytes is a file's listed size rather than unknown.
+	sized   bool
+	scanErr error
 }
 
 // deleteConfirmText renders the confirmation for a delete of targets. It names
@@ -518,7 +520,7 @@ func (c *Controller) Delete() {
 		case model.File:
 			t := deleteTarget{name: n, key: *o.FullPath, objects: 1}
 			if o.Size != nil {
-				t.bytes = *o.Size
+				t.bytes, t.sized = *o.Size, true
 			}
 			targets = append(targets, t)
 		}
@@ -653,7 +655,11 @@ func (c *Controller) runDelete(targets []deleteTarget, bucket *model.Object) {
 				case isTrashed(trash, t.key):
 					purge = append(purge, t.key)
 				default:
-					moves = append(moves, model.FileMove{Src: t.key, Dst: trashKeyFor(trash, stamp, t.key)})
+					size := model.SizeUnknown
+					if t.sized {
+						size = t.bytes
+					}
+					moves = append(moves, model.FileMove{Src: t.key, Dst: trashKeyFor(trash, stamp, t.key), Size: size})
 				}
 			}
 			if len(moves)+len(purge) > 1 {
@@ -1778,6 +1784,8 @@ type renameItem struct {
 	shortName string
 	srcKey    string
 	isFolder  bool
+	// size is a file's listed size, or model.SizeUnknown.
+	size int64
 }
 
 // renameOp is a resolved batch-rename operation (src → dst within one bucket).
@@ -1786,6 +1794,7 @@ type renameOp struct {
 	dstKey   string
 	label    string
 	isFolder bool
+	size     int64 // a file's listed size, or model.SizeUnknown
 }
 
 // applyRenamePattern computes a new name from orig using pattern tokens:
@@ -1848,6 +1857,7 @@ func planBatchRename(items []renameItem, currentPath, pattern, find, replace str
 			dstKey:   dstKey,
 			label:    fmt.Sprintf("%s → %s", it.shortName, newName),
 			isFolder: it.isFolder,
+			size:     it.size,
 		})
 	}
 	if len(ops) == 0 {
@@ -1866,7 +1876,11 @@ func (c *Controller) batchRename(names []string) {
 		if !ok || (o.Ot != model.File && o.Ot != model.Folder) {
 			continue
 		}
-		items = append(items, renameItem{shortName: *o.Key, srcKey: *o.FullPath, isFolder: o.Ot == model.Folder})
+		size := model.SizeUnknown
+		if o.Ot == model.File && o.Size != nil {
+			size = *o.Size
+		}
+		items = append(items, renameItem{shortName: *o.Key, srcKey: *o.FullPath, isFolder: o.Ot == model.Folder, size: size})
 	}
 	if len(items) == 0 {
 		return
@@ -1967,8 +1981,49 @@ func (c *Controller) runBatchRename(ops []renameOp, skip map[string]bool) {
 		okCount := 0
 		canceled := false
 
+		// The files are renamed together: copied in parallel, their old names
+		// removed in one DeleteObjects batch. planBatchRename has already
+		// refused duplicate targets and a target that is another item's
+		// source, so no two of these touch the same key. Skipped files were
+		// dropped before this (keepUnskippedRenames).
+		batched := map[int]bool{}
+		var files []model.FileMove
+		for i, op := range ops {
+			if !op.isFolder {
+				batched[i] = true
+				files = append(files, model.FileMove{Src: op.srcKey, Dst: op.dstKey, Size: op.size})
+			}
+		}
+		if len(files) < 2 {
+			batched = nil
+		} else {
+			c.shell.Do(func() {
+				progress.SetText(fmt.Sprintf("Renaming\n%d files", len(files)))
+			})
+			errs := mdl.TransferFiles(ctx, bucket, bucket, files, true, nil)
+			for i, op := range ops {
+				if !batched[i] {
+					continue
+				}
+				if err, bad := errs[op.srcKey]; bad {
+					if ctx.Err() != nil {
+						canceled = true
+						continue
+					}
+					failed = append(failed, opFailure{item: retryItem{label: op.label, target: op}, err: err})
+					continue
+				}
+				okCount++
+				moved = append(moved, transferPair{srcBucket: bucket, dstBucket: bucket, srcKey: op.srcKey, dstKey: op.dstKey, skip: skip,
+					size: op.size, sized: op.size != model.SizeUnknown})
+			}
+		}
+
 	loop:
 		for i, op := range ops {
+			if batched[i] {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				canceled = true
@@ -2036,6 +2091,9 @@ type copyMoveItem struct {
 	// cross-profile copy needs it for progress totals, and the listing it
 	// came from may be long gone by the time the transfer runs.
 	size int64
+	// sized is set when size is the listed size (a file whose listing gave
+	// one), so a server-side copy can skip the HEAD that would look it up.
+	sized bool
 }
 
 // clipboard holds objects yanked (copy) or cut (move) for a later paste.
@@ -2067,6 +2125,10 @@ type transferPair struct {
 	// as MoveKeys' skip. For a recorded move it is the overwrite scan's
 	// answer; invertOps turns it into the undo's (see undoSkip).
 	skip map[string]bool
+	// size is a file's size when sized is set: the undo's copy back then
+	// needs no HEAD to choose its path.
+	size  int64
+	sized bool
 }
 
 // undoOp is a one-step undo: reverse moves (already inverted) plus a label.
@@ -2090,6 +2152,8 @@ func invertOps(ops []transferPair) []transferPair {
 			srcKey: o.dstKey, dstKey: o.srcKey,
 			isFolder: o.isFolder,
 			skip:     undoSkip(o),
+			size:     o.size,
+			sized:    o.sized,
 		}
 	}
 	return out
@@ -2153,11 +2217,7 @@ func (c *Controller) copyItemsFromSelection() []copyMoveItem {
 		if o.Ot != model.File && o.Ot != model.Folder {
 			continue
 		}
-		it := copyMoveItem{shortName: *o.Key, srcKey: *o.FullPath, isFolder: o.Ot == model.Folder}
-		if o.Size != nil {
-			it.size = *o.Size
-		}
-		items = append(items, it)
+		items = append(items, itemFor(o))
 	}
 	return items
 }
@@ -2227,11 +2287,7 @@ func (c *Controller) copyOrMove(isMove bool) {
 		if !ok || (o.Ot != model.File && o.Ot != model.Folder) {
 			continue
 		}
-		items = append(items, copyMoveItem{
-			shortName: *o.Key,
-			srcKey:    *o.FullPath,
-			isFolder:  o.Ot == model.Folder,
-		})
+		items = append(items, itemFor(o))
 	}
 	if len(items) == 0 {
 		return
@@ -2381,12 +2437,13 @@ func (c *Controller) runCopyOrMove(isMove bool, title string, items []copyMoveIt
 }
 
 // copyItemsToOps projects the controller's clipboard entries onto the
-// operation's. The size the controller carries is only needed by the
-// cross-profile copy, which streams bytes and has its own flow.
+// operation's. A file's listed size travels with it, so the server-side copy
+// need not HEAD the source to learn it.
 func copyItemsToOps(items []copyMoveItem) []ops.CopyItem {
 	out := make([]ops.CopyItem, 0, len(items))
 	for _, it := range items {
-		out = append(out, ops.CopyItem{ShortName: it.shortName, SrcKey: it.srcKey, IsFolder: it.isFolder})
+		out = append(out, ops.CopyItem{ShortName: it.shortName, SrcKey: it.srcKey, IsFolder: it.isFolder,
+			Size: it.size, SizeKnown: it.sized})
 	}
 	return out
 }
@@ -2399,9 +2456,20 @@ func opsToTransferPairs(moved []ops.Transfer) []transferPair {
 			srcBucket: m.SrcBucket, dstBucket: m.DstBucket,
 			srcKey: m.SrcKey, dstKey: m.DstKey, isFolder: m.IsFolder,
 			skip: m.Skip,
+			size: m.Size, sized: m.SizeKnown,
 		})
 	}
 	return out
+}
+
+// itemFor is the copy/move entry for a listed file or folder, with the file's
+// listed size when the listing had one.
+func itemFor(o *model.Object) copyMoveItem {
+	it := copyMoveItem{shortName: *o.Key, srcKey: *o.FullPath, isFolder: o.Ot == model.Folder}
+	if o.Size != nil && o.Ot == model.File {
+		it.size, it.sized = *o.Size, true
+	}
+	return it
 }
 
 // clipItems maps objects to clipboard/copy entries, skipping anything that is
@@ -2415,7 +2483,7 @@ func clipItems(objs []*model.Object) []copyMoveItem {
 		if o.Ot != model.File && o.Ot != model.Folder {
 			continue
 		}
-		items = append(items, copyMoveItem{shortName: *o.Key, srcKey: *o.FullPath, isFolder: o.Ot == model.Folder})
+		items = append(items, itemFor(o))
 	}
 	return items
 }
@@ -2544,6 +2612,56 @@ func (c *Controller) Undo() {
 	confirmLay = c.pushRaw(confirm)
 }
 
+// undoFiles moves the undo's files back in parallel, a bucket pair at a
+// time, with the sources removed in DeleteObjects batches — the reverse of a
+// batch rename or a multi-file move costs what the forward run did, not a
+// HEAD, a copy and a delete per file in sequence. A file the original move
+// skipped is left to the loop, which leaves it alone. It returns the indexes
+// it handled, the failures (as "key: error" lines) and how many went back.
+// The items of one undo never share a destination: they reverse a single run,
+// which wrote each key at most once.
+func undoFiles(ctx context.Context, mdl *model.Model, items []transferPair) (map[int]bool, []string, int) {
+	type pair struct{ src, dst string }
+	groups := map[pair][]int{}
+	for i, it := range items {
+		if it.isFolder || it.skip[it.dstKey] || it.srcBucket == nil || it.dstBucket == nil {
+			continue
+		}
+		k := pair{*it.srcBucket.Key, *it.dstBucket.Key}
+		groups[k] = append(groups[k], i)
+	}
+	handled := map[int]bool{}
+	var failed []string
+	ok := 0
+	for _, idx := range groups {
+		if len(idx) < 2 {
+			continue
+		}
+		files := make([]model.FileMove, 0, len(idx))
+		for _, i := range idx {
+			size := model.SizeUnknown
+			if items[i].sized {
+				size = items[i].size
+			}
+			files = append(files, model.FileMove{Src: items[i].srcKey, Dst: items[i].dstKey, Size: size})
+		}
+		first := items[idx[0]]
+		errs := mdl.TransferFiles(ctx, first.srcBucket, first.dstBucket, files, true, nil)
+		for _, i := range idx {
+			if err, bad := errs[items[i].srcKey]; bad {
+				if ctx.Err() != nil {
+					continue // cancelled: left for no one, as the loop would
+				}
+				failed = append(failed, fmt.Sprintf("%s: %v", items[i].srcKey, err))
+			} else {
+				ok++
+			}
+			handled[i] = true
+		}
+	}
+	return handled, failed, ok
+}
+
 // runUndo applies the reverse moves behind a cancellable progress modal.
 func (c *Controller) runUndo(op *undoOp) {
 	// lay is assigned below; every handler here runs after that.
@@ -2562,8 +2680,15 @@ func (c *Controller) runUndo(op *undoOp) {
 	go func() {
 		var failed []string
 		okCount := 0
+		// Files go back together (see undoFiles); folders, and a lone file,
+		// one at a time below.
+		batched, bf, bok := undoFiles(ctx, mdl, op.items)
+		failed, okCount = append(failed, bf...), okCount+bok
 	loop:
 		for i, it := range op.items {
+			if batched[i] {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				break loop

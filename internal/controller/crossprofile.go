@@ -85,6 +85,7 @@ func (c *Controller) CopyToProfile() {
 		// the bucket root, so totals were 0 and progress/ETA garbage.
 		if o.Size != nil {
 			it.size = *o.Size
+			it.sized = o.Ot == model.File
 		}
 		items = append(items, it)
 	}

@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
 )
@@ -106,11 +109,9 @@ func TestPurgeConfirmText(t *testing.T) {
 }
 
 func TestBatchCountsChangedSkippedFailedAndRetries(t *testing.T) {
-	var seen []string
 	b := &Batch{
 		Verb: "tags", Confirm: "sure?", Keys: []string{"a", "b", "c", "d"},
 		Apply: func(_ context.Context, k string) error {
-			seen = append(seen, k)
 			switch k {
 			case "b":
 				return ErrUnchanged
@@ -132,14 +133,66 @@ func TestBatchCountsChangedSkippedFailedAndRetries(t *testing.T) {
 		t.Errorf("descriptor = %+v", d)
 	}
 
+	// A cancel stops dispatch: what was in flight (at most BatchWorkers)
+	// finishes, nothing more starts, and nothing counts as failed.
 	ctx, cancel := context.WithCancel(context.Background())
-	n := 0
-	res = (&Batch{Keys: []string{"a", "b", "c"}, Apply: func(context.Context, string) error {
-		n++
-		cancel()
-		return nil
+	var n atomic.Int32
+	keys := make([]string, 100)
+	for i := range keys {
+		keys[i] = fmt.Sprint(i)
+	}
+	res = (&Batch{Keys: keys, Apply: func(ctx context.Context, _ string) error {
+		if n.Add(1) == 1 {
+			cancel()
+		}
+		<-ctx.Done()
+		return ctx.Err()
 	}}).Run(ctx, &recorder{})
-	if !res.Canceled || n != 1 || res.Done != 1 {
-		t.Errorf("after cancel: applied %d, done %d, canceled %v", n, res.Done, res.Canceled)
+	if !res.Canceled || int(n.Load()) > BatchWorkers || res.Failed() != 0 || res.Retry != nil {
+		t.Errorf("after cancel: applied %d (max %d), canceled %v, failed %d", n.Load(), BatchWorkers, res.Canceled, res.Failed())
+	}
+}
+
+// The keys are applied BatchWorkers at a time: each Apply here waits until
+// that many are running together, which a one-at-a-time loop never reaches.
+func TestBatchAppliesKeysConcurrently(t *testing.T) {
+	var running, peak atomic.Int32
+	all := make(chan struct{})
+	var once sync.Once
+	keys := make([]string, 3*BatchWorkers)
+	for i := range keys {
+		keys[i] = fmt.Sprint(i)
+	}
+	done := make(chan Result, 1)
+	go func() {
+		done <- (&Batch{Keys: keys, Apply: func(context.Context, string) error {
+			now := running.Add(1)
+			defer running.Add(-1)
+			for {
+				p := peak.Load()
+				if now <= p || peak.CompareAndSwap(p, now) {
+					break
+				}
+			}
+			if now == BatchWorkers {
+				once.Do(func() { close(all) })
+			}
+			select {
+			case <-all:
+			case <-time.After(5 * time.Second):
+			}
+			return nil
+		}}).Run(context.Background(), &recorder{})
+	}()
+	select {
+	case res := <-done:
+		if res.Done != len(keys) {
+			t.Errorf("done %d of %d", res.Done, len(keys))
+		}
+		if peak.Load() != BatchWorkers {
+			t.Errorf("peak concurrency %d, want %d", peak.Load(), BatchWorkers)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("batch did not finish")
 	}
 }

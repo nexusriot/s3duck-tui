@@ -30,7 +30,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -339,9 +341,40 @@ func startTUIWith(t *testing.T, h *home, env []string, args ...string) *tui {
 			// kill-server would drop them, so quit the way a user does first.
 			u.quitForCoverage()
 		}
+		// kill-server hangs up the pane, and SIGHUP is a quit to the app: it
+		// saves the profiles and its location into HOME on the way out. The
+		// test's TempDir is removed after this cleanup returns, so returning
+		// before the app has exited raced that last write — "directory not
+		// empty", on whichever test lost.
+		pid := u.panePID()
 		_ = exec.Command("tmux", "-L", u.sock, "kill-server").Run()
+		waitExited(pid, 20*time.Second)
 	})
 	return u
+}
+
+// panePID is the app's process id (the pane execs it), or 0 when the pane is
+// gone already.
+func (u *tui) panePID() int {
+	out, err := exec.Command("tmux", "-L", u.sock, "display-message", "-p", "-t", "e2e", "#{pane_pid}").Output()
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return pid
+}
+
+// waitExited waits until pid no longer exists, up to limit.
+func waitExited(pid int, limit time.Duration) {
+	if pid <= 0 {
+		return
+	}
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func (u *tui) tmux(args ...string) string {

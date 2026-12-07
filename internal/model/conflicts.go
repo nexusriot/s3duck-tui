@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -17,12 +18,12 @@ import (
 
 const (
 	// conflictHeadLimit is how many candidates are probed individually with
-	// HeadObject before it becomes cheaper to list the destination prefix
-	// once. A rename checks one key and must not pay for a recursive listing
-	// of the whole folder; a folder copy checks thousands and must not pay for
-	// thousands of round trips. The probes run concurrently, so this many is
-	// a few round trips rather than a few dozen.
-	conflictHeadLimit = 32
+	// HeadObject before a listing is tried instead. On AWS a LIST is billed
+	// like about twelve HEADs, so from twelve keys one listing page is the
+	// cheaper answer as well as the single round trip; below that the HEADs
+	// (concurrent, so a round trip or two) win. A rename checks one key and
+	// must not pay for a listing of the whole folder.
+	conflictHeadLimit = 12
 	// conflictHeadWorkers bounds those concurrent probes.
 	conflictHeadWorkers = 8
 )
@@ -120,19 +121,7 @@ func (m *Model) Conflicts(ctx context.Context, bucket *Object, keys []string) ([
 		return nil, err
 	}
 
-	// Probe a handful of keys directly; fall back to one listing only for a
-	// batch large enough to be worth it. The listing is scoped to the keys'
-	// CommonPrefix — which is empty when they sit at the bucket root, and
-	// listing a whole bucket to check a few names would be far worse than the
-	// round trips it saves.
-	var fileHits []string
-	switch {
-	case len(files) == 0:
-	case len(files) <= conflictHeadLimit:
-		fileHits, err = m.conflictsByHead(ctx, bucket, files)
-	default:
-		fileHits, err = m.conflictsByListing(ctx, bucket, files)
-	}
+	fileHits, err := m.conflictingFiles(ctx, bucket, files)
 	if err != nil {
 		return nil, err
 	}
@@ -219,30 +208,131 @@ func (m *Model) conflictsByHead(ctx context.Context, bucket *Object, keys []stri
 	return found, nil
 }
 
-// conflictsByListing lists the candidates' common prefix once and intersects.
-// It is given plain object keys only; folder candidates are answered by
-// conflictingFolders.
-func (m *Model) conflictsByListing(ctx context.Context, bucket *Object, keys []string) ([]string, error) {
-	objs, err := m.ListObjects(ctx, CommonPrefix(keys), bucket)
-	if err != nil {
-		return nil, err
+// conflictingFiles reports which of the plain object keys exist, choosing
+// the cheapest answer that stays bounded however big the destination is:
+//
+//   - a handful of keys: HEAD each (conflictsByHead);
+//   - otherwise one recursive listing of the keys' longest common prefix — a
+//     copied folder's destination subtree, a batch of names sharing a stem —
+//     abandoned once it runs past a few pages more than the keys could fill,
+//     because then the prefix holds far more than the keys (the bucket root,
+//     a parent full of other folders). It used to list that prefix in full:
+//     renaming a few dozen files at the root of a large bucket listed the
+//     whole bucket before asking anything;
+//   - then one delimited listing per parent folder, of just the names'
+//     common stem, capped the same way;
+//   - and HEADs for whatever a capped listing could not answer.
+func (m *Model) conflictingFiles(ctx context.Context, bucket *Object, files []string) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	if len(files) < conflictHeadLimit {
+		return m.conflictsByHead(ctx, bucket, files)
+	}
+	if found, ok, err := m.conflictsByListing(ctx, bucket, longestCommonPrefix(files), "", files); err != nil || ok {
+		return found, err
 	}
 
-	existing := make(map[string]bool, len(objs))
-	for _, o := range objs {
-		if o.Key != nil {
-			existing[*o.Key] = true
+	groups := map[string][]string{}
+	var dirs []string
+	for _, k := range files {
+		d := k[:strings.LastIndex(k, "/")+1]
+		if groups[d] == nil {
+			dirs = append(dirs, d)
 		}
+		groups[d] = append(groups[d], k)
 	}
-
-	var found []string
-	for _, k := range keys {
-		if existing[k] {
-			found = append(found, k)
+	var found, probe []string
+	for _, d := range dirs {
+		keys := groups[d]
+		if len(keys) < conflictHeadLimit {
+			probe = append(probe, keys...)
+			continue
 		}
+		hits, ok, err := m.conflictsByListing(ctx, bucket, longestCommonPrefix(keys), "/", keys)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			probe = append(probe, keys...)
+			continue
+		}
+		found = append(found, hits...)
+	}
+	if len(probe) > 0 {
+		hits, err := m.conflictsByHead(ctx, bucket, probe)
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, hits...)
 	}
 	sort.Strings(found)
 	return found, nil
+}
+
+// conflictListPages is how many listing pages conflictsByListing reads for n
+// keys before it concludes the prefix holds too much else to be worth
+// reading: the pages the keys themselves could fill, plus two.
+func conflictListPages(n int) int { return (n+999)/1000 + 2 }
+
+// conflictsByListing lists prefix (with delimiter, if set) and intersects it
+// with keys. ok is false when it stopped at conflictListPages without reaching
+// the end — the caller then asks another way, having spent at most that many
+// requests. Plain object keys only; folders are conflictingFolders'.
+func (m *Model) conflictsByListing(ctx context.Context, bucket *Object, prefix, delimiter string, keys []string) (found []string, ok bool, err error) {
+	want := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		want[k] = true
+	}
+	in := &s3.ListObjectsV2Input{
+		Bucket:       aws.String(*bucket.Key),
+		Prefix:       aws.String(prefix),
+		EncodingType: s3t.EncodingTypeUrl,
+	}
+	if delimiter != "" {
+		in.Delimiter = aws.String(delimiter)
+	}
+	for page := 0; ; page++ {
+		if page == conflictListPages(len(keys)) {
+			return nil, false, nil
+		}
+		out, err := m.Client.ListObjectsV2(ctx, in)
+		if err != nil {
+			return nil, false, err
+		}
+		decodeListV2(out)
+		for _, o := range out.Contents {
+			if k := aws.ToString(o.Key); want[k] {
+				found = append(found, k)
+			}
+		}
+		if !out.IsTruncated || out.NextContinuationToken == nil {
+			break
+		}
+		in.ContinuationToken = out.NextContinuationToken
+	}
+	sort.Strings(found)
+	return found, true, nil
+}
+
+// longestCommonPrefix is the longest string every key starts with — not cut
+// at a "/" like CommonPrefix, because a listing's prefix need not end at one,
+// and the narrower it is the less there is to read.
+func longestCommonPrefix(keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	p := keys[0]
+	for _, k := range keys[1:] {
+		for !strings.HasPrefix(k, p) {
+			p = p[:len(p)-1]
+		}
+	}
+	// Never end inside a multi-byte character: the prefix travels as text.
+	for len(p) > 0 && !utf8.ValidString(p) {
+		p = p[:len(p)-1]
+	}
+	return p
 }
 
 // IsNotFound is isNotFound for callers outside the package: the restore

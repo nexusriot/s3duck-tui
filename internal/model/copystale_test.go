@@ -189,17 +189,18 @@ func TestSetStorageClassFromStillRereadsBeforeAMultipartCopy(t *testing.T) {
 	}
 }
 
-// Moving N files costs N copies and one batched delete, deletes only what
+// Moving N files of known size costs N copies and one batched delete (no HEADs), deletes only what
 // copied, and reports a failed copy against its own key.
 func TestMoveFilesEachBatchesTheDeletes(t *testing.T) {
 	var mu sync.Mutex
-	var copies, deleteBatches int
+	var copies, deleteBatches, heads int
 	var deleted []string
 	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodHead:
+			heads++
 			w.Header().Set("Content-Length", "3")
 		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
 			copies++
@@ -226,9 +227,15 @@ func TestMoveFilesEachBatchesTheDeletes(t *testing.T) {
 
 	var moves []FileMove
 	for i := 0; i < 25; i++ {
-		moves = append(moves, FileMove{Src: fmt.Sprintf("k%02d", i), Dst: fmt.Sprintf("trash/k%02d", i)})
+		moves = append(moves, FileMove{Src: fmt.Sprintf("k%02d", i), Dst: fmt.Sprintf("trash/k%02d", i), Size: 3})
 	}
+	// One whose size the caller does not know is read first.
+	moves[3].Size = SizeUnknown
 	errs := m.MoveFilesEach(context.Background(), BucketObject("b"), moves)
+
+	if heads != 1 {
+		t.Errorf("%d HEADs, want 1: a listed size needs no HEAD, only the unknown one does", heads)
+	}
 
 	if copies != 25 || deleteBatches != 1 {
 		t.Errorf("%d copies and %d DeleteObjects, want 25 and 1", copies, deleteBatches)
@@ -243,5 +250,44 @@ func TestMoveFilesEachBatchesTheDeletes(t *testing.T) {
 		if k == "k07" {
 			t.Error("k07's copy failed, yet its source was deleted")
 		}
+	}
+}
+
+// A copy (move=false) between buckets writes every file into the destination
+// bucket and deletes nothing; done hears about each file once.
+func TestTransferFilesCopiesAcrossBucketsWithoutDeleting(t *testing.T) {
+	var mu sync.Mutex
+	var dsts []string
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+			if src := r.Header.Get("x-amz-copy-source"); !strings.HasPrefix(src, "src/") && !strings.HasPrefix(src, "/src/") {
+				t.Errorf("copy source %q, want from bucket src", src)
+			}
+			dsts = append(dsts, r.URL.Path)
+			_, _ = w.Write([]byte(`<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	m := fakeModel(t, f, false)
+	var files []FileMove
+	for i := 0; i < 5; i++ {
+		files = append(files, FileMove{Src: fmt.Sprintf("a/%d", i), Dst: fmt.Sprintf("b/%d", i), Size: 1})
+	}
+	var done int
+	errs := m.TransferFiles(context.Background(), BucketObject("src"), BucketObject("dst"), files, false, func(string, error) { done++ })
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	sort.Strings(dsts)
+	if len(dsts) != 5 || dsts[0] != "/dst/b/0" {
+		t.Errorf("copies to %v", dsts)
+	}
+	if done != 5 {
+		t.Errorf("done called %d times, want 5", done)
 	}
 }

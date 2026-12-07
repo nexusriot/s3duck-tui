@@ -589,12 +589,16 @@ func TestInvertOps(t *testing.T) {
 	bA := &model.Object{Key: strptr("A"), Ot: model.Bucket}
 	bB := &model.Object{Key: strptr("B"), Ot: model.Bucket}
 	fwd := []transferPair{
-		{srcBucket: bA, dstBucket: bB, srcKey: "a/x.txt", dstKey: "b/x.txt", isFolder: false},
+		{srcBucket: bA, dstBucket: bB, srcKey: "a/x.txt", dstKey: "b/x.txt", isFolder: false, size: 7, sized: true},
 		{srcBucket: bA, dstBucket: bA, srcKey: "old/", dstKey: "new/", isFolder: true},
 	}
 	inv := invertOps(fwd)
 	if len(inv) != 2 {
 		t.Fatalf("len = %d, want 2", len(inv))
+	}
+	// The file's size travels into the undo, so moving it back needs no HEAD.
+	if !inv[0].sized || inv[0].size != 7 {
+		t.Errorf("inv[0] lost the size: %d %v", inv[0].size, inv[0].sized)
 	}
 	// Each inverted op swaps src/dst so applying it moves the object back.
 	if inv[0].srcBucket != bB || inv[0].dstBucket != bA || inv[0].srcKey != "b/x.txt" || inv[0].dstKey != "a/x.txt" {

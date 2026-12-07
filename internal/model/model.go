@@ -1872,22 +1872,44 @@ func (m *Model) MoveKeys(
 	return len(copied), nil
 }
 
-// FileMove names one object to move within a bucket.
-type FileMove struct{ Src, Dst string }
+// FileMove names one object to move within a bucket. Size is the source's
+// size as listed, or SizeUnknown: a known size spares the HEAD a copy would
+// otherwise make to choose between a single-request and a multipart copy (the
+// multipart path re-reads the source anyway, so a stale size cannot truncate).
+type FileMove struct {
+	Src, Dst string
+	Size     int64
+}
 
-// MoveFilesEach moves single objects inside one bucket and reports per source
-// key: the result holds an error for each key that did not move, and nothing
-// for those that did. The copies run folderCopyWorkers at a time and the
-// sources of the ones that copied are removed in DeleteObjects batches of 1000,
-// so N files cost N copies and ceil(N/1000) deletes where moving them one by
-// one costs N copies and N deletes, strictly in sequence — what a safe-delete
-// of a marked selection used to pay. Only what was copied is deleted, and a
-// source whose copy failed stays where it is.
+// MoveFilesEach moves single objects inside one bucket; see TransferFiles.
+// It is what a safe delete of a marked selection uses to put files in the
+// trash.
 func (m *Model) MoveFilesEach(ctx context.Context, bucket *Object, moves []FileMove) map[string]error {
+	return m.TransferFiles(ctx, bucket, bucket, moves, true, nil)
+}
+
+// TransferFiles copies single objects from srcBucket to dstBucket — and, with
+// move set, removes the sources of the ones that copied — reporting per
+// source key: the result holds an error for each file that did not make it,
+// and nothing for those that did. The copies run folderCopyWorkers at a time
+// and a move's sources go in DeleteObjects batches of 1000, so N files cost N
+// copies (no HEADs when their sizes are known) and ceil(N/1000) deletes,
+// where handling them one by one costs a HEAD, a copy and a delete each,
+// strictly in sequence — what a copy, move, rename, trash restore or safe
+// delete of a marked selection used to pay. Only what was copied is deleted:
+// a source whose copy failed stays where it is.
+//
+// done, when set, is called once per file as its copy finishes, from the
+// worker goroutines (serialized), for progress. Files not started because ctx
+// was cancelled are reported with ctx's error.
+//
+// The caller must not pass two files with the same destination: they would
+// race, and which one lands is unspecified.
+func (m *Model) TransferFiles(ctx context.Context, srcBucket, dstBucket *Object, files []FileMove, move bool, done func(src string, err error)) map[string]error {
 	errs := map[string]error{}
-	if bucket == nil || bucket.Key == nil {
-		for _, mv := range moves {
-			errs[mv.Src] = fmt.Errorf("bucket is nil")
+	if srcBucket == nil || srcBucket.Key == nil || dstBucket == nil || dstBucket.Key == nil {
+		for _, f := range files {
+			errs[f.Src] = fmt.Errorf("bucket is nil")
 		}
 		return errs
 	}
@@ -1897,31 +1919,36 @@ func (m *Model) MoveFilesEach(ctx context.Context, bucket *Object, moves []FileM
 		wg     sync.WaitGroup
 	)
 	sem := make(chan struct{}, folderCopyWorkers)
-	for _, mv := range moves {
+	for _, f := range files {
 		if ctx.Err() != nil {
 			mu.Lock()
-			errs[mv.Src] = ctx.Err()
+			errs[f.Src] = ctx.Err()
 			mu.Unlock()
 			continue
 		}
 		sem <- struct{}{}
 		wg.Add(1)
-		go func(mv FileMove) {
+		go func(f FileMove) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			err := m.CopyObject(ctx, bucket, bucket, mv.Src, mv.Dst)
+			err := m.CopyObjectSized(ctx, srcBucket, dstBucket, f.Src, f.Dst, f.Size)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				errs[mv.Src] = err
-				return
+				errs[f.Src] = err
+			} else {
+				copied = append(copied, f.Src)
 			}
-			copied = append(copied, mv.Src)
-		}(mv)
+			if done != nil {
+				done(f.Src, err)
+			}
+		}(f)
 	}
 	wg.Wait()
-	for k, err := range m.DeleteKeysEach(ctx, bucket, copied) {
-		errs[k] = fmt.Errorf("copied ok, but failed to delete source: %w", err)
+	if move {
+		for k, err := range m.DeleteKeysEach(ctx, srcBucket, copied) {
+			errs[k] = fmt.Errorf("copied ok, but failed to delete source: %w", err)
+		}
 	}
 	return errs
 }

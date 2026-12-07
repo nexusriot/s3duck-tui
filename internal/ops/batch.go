@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // KindBatch is a per-object change applied to a list of keys: a storage
@@ -14,7 +15,7 @@ const KindBatch Kind = "batch"
 // alone (already in the asked-for state): counted as skipped, not done.
 var ErrUnchanged = errors.New("unchanged")
 
-// Batch applies one change to each key in turn. The keys are resolved before
+// Batch applies one change to each key, BatchWorkers at a time. The keys are resolved before
 // it starts — marked folders expanded to the objects in them — so the
 // confirmation can say how many objects it touches, and a retry re-runs
 // exactly the keys that failed.
@@ -39,32 +40,67 @@ func (b *Batch) Describe() Descriptor {
 	}
 }
 
+// BatchWorkers is how many keys a Batch applies at once. Every change is a
+// round trip or two of pure latency (a HEAD, then a copy in place, a tag
+// write or a restore request) with no bulk form in the S3 API, so the
+// requests cannot be fewer; one at a time, a thousand objects took several
+// minutes of waiting. The requests are the same either way.
+const BatchWorkers = 8
+
 func (b *Batch) Run(ctx context.Context, rep Reporter) Result {
 	led := &ledger{}
-	var failed []string
+	// failed is by index, so a retry lists the keys in the order given.
+	failedAt := make([]bool, len(b.Keys))
+	var (
+		mu       sync.Mutex
+		finished int
+		wg       sync.WaitGroup
+	)
+	sem := make(chan struct{}, BatchWorkers)
 	for i, key := range b.Keys {
 		if ctx.Err() != nil {
 			led.cancel()
 			break
 		}
-		rep.Progress(Progress{Items: i, TotalItems: len(b.Keys), ByObject: true, Active: []string{key}})
-		err := b.Apply(ctx, key)
-		switch {
-		case err == nil:
-			led.ok(0, false)
-		case errors.Is(err, ErrUnchanged):
-			led.skip()
-		case ctx.Err() != nil:
-			led.cancel()
-		default:
-			led.fail(key, err)
-			failed = append(failed, key)
-		}
+		sem <- struct{}{}
 		if ctx.Err() != nil {
+			<-sem
 			led.cancel()
 			break
 		}
+		wg.Add(1)
+		go func(i int, key string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			err := b.Apply(ctx, key)
+			switch {
+			case err == nil:
+				led.ok(0, false)
+			case errors.Is(err, ErrUnchanged):
+				led.skip()
+			case ctx.Err() != nil:
+				led.cancel()
+			default:
+				led.fail(key, err)
+				mu.Lock()
+				failedAt[i] = true
+				mu.Unlock()
+			}
+			// Under the lock: a Reporter need not be safe for concurrent use.
+			mu.Lock()
+			finished++
+			rep.Progress(Progress{Items: finished, TotalItems: len(b.Keys), ByObject: true, Active: []string{key}})
+			mu.Unlock()
+		}(i, key)
 	}
+	wg.Wait()
+	var failed []string
+	for i, bad := range failedAt {
+		if bad {
+			failed = append(failed, b.Keys[i])
+		}
+	}
+
 	res := led.result()
 	rep.Progress(Progress{Items: res.Done + res.Skipped + res.Failed(), TotalItems: len(b.Keys), ByObject: true})
 	rep.Log("%s: %d changed, %d already so, %d failed", b.Verb, res.Done, res.Skipped, res.Failed())

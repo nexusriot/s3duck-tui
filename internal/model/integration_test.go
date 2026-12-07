@@ -996,7 +996,7 @@ func TestIntegrationConflicts(t *testing.T) {
 	})
 
 	t.Run("a batch past the probe limit is answered by one listing", func(t *testing.T) {
-		// Deliberately over conflictHeadLimit so this takes the listing
+		// Over conflictHeadLimit, so this takes a listing
 		// branch rather than the per-key probes; both must agree.
 		var keys []string
 		for i := 0; i < 40; i++ {

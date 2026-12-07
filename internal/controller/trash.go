@@ -158,6 +158,8 @@ type restoreOp struct {
 	// restored: a mark left on a row that is gone made the next R, Delete or
 	// download in that folder resolve nothing and silently do nothing.
 	name string
+	// size is a file's listed size, or model.SizeUnknown.
+	size int64
 }
 
 // RestoreFromTrash moves the marked items (or the highlighted one) out of the
@@ -188,7 +190,11 @@ func (c *Controller) RestoreFromTrash() {
 		if dst == "" {
 			continue
 		}
-		ops = append(ops, restoreOp{src: src, dst: dst, isFolder: o.Ot == model.Folder, name: n})
+		size := model.SizeUnknown
+		if o.Ot == model.File && o.Size != nil {
+			size = *o.Size
+		}
+		ops = append(ops, restoreOp{src: src, dst: dst, isFolder: o.Ot == model.Folder, name: n, size: size})
 	}
 	if len(ops) == 0 {
 		c.error("Nothing to restore", fmt.Errorf("select items inside %s — only objects in the trash carry the key they came from", trash))
@@ -232,7 +238,69 @@ func (c *Controller) runTrashRestore(mdl *model.Model, bucket *model.Object, ops
 		defer cancel()
 		res := newOpResult("Restore")
 		canceled := false
+
+		// Marked files go back together: copied in parallel and removed from
+		// the trash in one DeleteObjects batch, rather than a HEAD, a copy and
+		// a delete each, one file at a time. Only files whose way back is
+		// theirs alone are batched — two trash copies of one key restore in
+		// order, below, as they always have.
+		batched := map[int]bool{}
+		dsts := map[string]int{}
+		for _, op := range ops {
+			if !op.isFolder {
+				dsts[op.dst]++
+			}
+		}
+		var moves []model.FileMove
+		var idx []int
 		for i, op := range ops {
+			if op.isFolder || dsts[op.dst] > 1 {
+				continue
+			}
+			batched[i] = true
+			if skip[op.dst] {
+				continue
+			}
+			moves = append(moves, model.FileMove{Src: op.src, Dst: op.dst, Size: op.size})
+			idx = append(idx, i)
+		}
+		if len(batched) < 2 {
+			batched = nil
+		} else {
+			c.shell.Do(func() {
+				progress.SetText(fmt.Sprintf("Restoring\n%d files", len(moves)))
+			})
+			errs := mdl.TransferFiles(ctx, bucket, bucket, moves, true, nil)
+			moved := map[int]bool{}
+			for _, i := range idx {
+				moved[i] = true
+			}
+			for i, op := range ops {
+				if !batched[i] {
+					continue
+				}
+				if !moved[i] {
+					res.skip() // the user kept what is at the destination
+					continue
+				}
+				if err, bad := errs[op.src]; bad {
+					if ctx.Err() != nil {
+						canceled = true
+						continue
+					}
+					res.fail(retryItem{label: op.src}, err)
+					continue
+				}
+				res.ok()
+				pane.UnselectIn(scope, op.name)
+				c.logActivity("Restored %s -> %s", op.src, op.dst)
+			}
+		}
+
+		for i, op := range ops {
+			if batched[i] {
+				continue
+			}
 			if ctx.Err() != nil {
 				canceled = true
 				break

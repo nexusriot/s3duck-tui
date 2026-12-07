@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
@@ -18,12 +19,25 @@ type Mover interface {
 		isFolder bool, skip map[string]bool, progress func(done, total int, key string)) (int, error)
 }
 
+// FilesMover is a Mover that can also copy or move many single files in one
+// go — in parallel, with a move's source deletes batched — instead of one
+// MoveKeys call per file. It is model.Model.TransferFiles; a Mover without it
+// gets the per-item path.
+type FilesMover interface {
+	TransferFiles(ctx context.Context, srcBucket, dstBucket *model.Object, files []model.FileMove,
+		move bool, done func(src string, err error)) map[string]error
+}
+
 // CopyItem is one thing the user picked: a file or a whole folder.
 type CopyItem struct {
 	// ShortName is the display name and the destination's last segment.
 	ShortName string
 	SrcKey    string
 	IsFolder  bool
+	// Size is a file's listed size when SizeKnown is set; it spares the copy
+	// a HEAD to choose between a single-request and a multipart copy.
+	Size      int64
+	SizeKnown bool
 }
 
 // Transfer records one completed move, source and destination, so it can be
@@ -38,6 +52,10 @@ type Transfer struct {
 	// before — so an undo must leave both alone rather than move the whole
 	// destination folder back over the sources the user chose to keep.
 	Skip map[string]bool
+	// Size is a moved file's size when SizeKnown is set, so the undo's copy
+	// back needs no HEAD either.
+	Size      int64
+	SizeKnown bool
 }
 
 // Copy copies — or, with Move set, moves — items between prefixes or buckets
@@ -86,7 +104,12 @@ func (c *Copy) Run(ctx context.Context, rep Reporter) Result {
 	// a file "docs" and a folder "docs/" share one.
 	var failed []CopyItem
 
-	for _, it := range c.Items {
+	handled := c.runFiles(ctx, rep, led, &moved, &failed)
+
+	for i, it := range c.Items {
+		if handled[i] {
+			continue
+		}
 		if ctx.Err() != nil {
 			led.cancel()
 			break
@@ -145,6 +168,80 @@ func (c *Copy) Run(ctx context.Context, rep Reporter) Result {
 		c.Title, res.Done, res.Objects, res.Failed(), c.DstBucketName, c.DstPrefix)
 
 	return c.withRetry(res, failed)
+}
+
+// runFiles sends the selection's files (two or more, not skipped) through the
+// mover's TransferFiles when it has one, and records each like the per-item
+// loop would. It returns the indexes of the items it handled; folders, and
+// everything when there is no batch to make, are left to the loop.
+func (c *Copy) runFiles(ctx context.Context, rep Reporter, led *ledger, moved *[]Transfer, failed *[]CopyItem) map[int]bool {
+	fm, ok := c.Mover.(FilesMover)
+	if !ok {
+		return nil
+	}
+	var files []model.FileMove
+	var idx []int
+	for i, it := range c.Items {
+		if it.IsFolder {
+			continue
+		}
+		dstKey := c.DstPrefix + it.ShortName
+		if c.Skip[dstKey] {
+			continue // the loop passes over it, as it always has
+		}
+		size := model.SizeUnknown
+		if it.SizeKnown {
+			size = it.Size
+		}
+		files = append(files, model.FileMove{Src: it.SrcKey, Dst: dstKey, Size: size})
+		idx = append(idx, i)
+	}
+	if len(files) < 2 {
+		return nil
+	}
+
+	short := make(map[string]string, len(idx))
+	for _, i := range idx {
+		short[c.Items[i].SrcKey] = c.Items[i].ShortName
+	}
+	finished := 0
+	errs := fm.TransferFiles(ctx, c.SrcBucket, c.DstBucket, files, c.Move, func(src string, _ error) {
+		finished++ // serialized by TransferFiles
+		rep.Progress(Progress{
+			Items:      finished,
+			TotalItems: len(files),
+			ByObject:   true,
+			Active:     []string{fmt.Sprintf("%s → %s", short[src], c.DstBucketName)},
+		})
+	})
+
+	handled := make(map[int]bool, len(idx))
+	for k, i := range idx {
+		it := c.Items[i]
+		handled[i] = true
+		if err, bad := errs[it.SrcKey]; bad {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				// Not started, or stopped by the cancel: not a failure (see
+				// the loop), and not retried as one.
+				led.cancel()
+				continue
+			}
+			led.fail(it.ShortName, err)
+			*failed = append(*failed, it)
+			continue
+		}
+		led.ok(0, false)
+		led.addObjects(1)
+		if c.Move {
+			*moved = append(*moved, Transfer{
+				SrcBucket: c.SrcBucket, DstBucket: c.DstBucket,
+				SrcKey: it.SrcKey, DstKey: files[k].Dst,
+				Skip: c.Skip,
+				Size: it.Size, SizeKnown: it.SizeKnown,
+			})
+		}
+	}
+	return handled
 }
 
 // apply runs one item through the mover, reporting the server's per-object

@@ -608,11 +608,11 @@ Every listing (`ListObjectsV2`, `ListObjectVersions`, `ListMultipartUploads`) is
 
 Each S3 request is a round trip and, on AWS, a line on the bill (a LIST or PUT costs about twelve GETs or HEADs). The rules the code follows, and the places they were measured against a real MinIO:
 
-- **One listing, not one request per key.** A recursive `cp -n` lists the destination once into a set; `rm -r` deletes exactly what one listing found; the overwrite check HEADs a handful of keys but lists past 32.
-- **Bulk deletes.** Marked files in the browser, `rm -r`, and a sync's deletes on S3 go out as `DeleteObjects`, a thousand keys per request (`Model.DeleteKeysEach` reports per key, so a failure still lands on its own row). A folder delete was already batched. The exception is a key XML cannot carry (a control character): a `DeleteObjects` body cannot name it — MinIO read such a batch as a different key and answered success while the object stayed — so `xmlUnsafe` sends those one at a time with `DeleteObject`.
+- **One listing, not one request per key.** A recursive `cp -n` lists the destination once into a set; `rm -r` deletes exactly what one listing found; the overwrite check HEADs fewer than 12 keys and otherwise lists their common prefix, with a page cap so a big bucket is never listed whole.
+- **Bulk deletes.** Marked files in the browser (with safe delete on, their sources once the trash copies are made), undeleting a selection, `rm -r`, and a sync's deletes on S3 go out as `DeleteObjects`, a thousand keys per request (`Model.DeleteKeysEach` reports per key, so a failure still lands on its own row). A folder delete was already batched. The exception is a key XML cannot carry (a control character): a `DeleteObjects` body cannot name it — MinIO read such a batch as a different key and answered success while the object stayed — so `xmlUnsafe` sends those one at a time with `DeleteObject`.
 - **Cache what does not change.** A bucket's region is asked once per `Model` (see *S3 compatibility notes*); a bucket picked from the list on screen is not looked up again with `ListBuckets`.
-- **Don't ask what the listing told you.** Copies take the listed size (no HEAD to choose single-request or multipart); downloads take the listed ETag to pin a resumable download (no HEAD); `sync --checksum` hashes only same-size pairs — a size difference already decides — and resolves each remote sum with one HEAD (`ChecksumMode` on), falling back to `GetObjectAttributes` only for a multipart object the HEAD cannot answer. The version browser stops paging once the listing has moved past the key.
-- **Latency-bound work runs in parallel.** Headless recursive `cp` runs `transfer_workers` objects at once, a folder copy or move 8 server-side copies at once, and checksum lookups 8 at once.
+- **Don't ask what the listing told you.** Copies take the listed size (no HEAD to choose single-request or multipart) — a safe delete's trash copies included; downloads take the listed ETag to pin a resumable download (no HEAD); `sync --checksum` hashes only same-size pairs — a size difference already decides — and resolves each remote sum with one HEAD (`ChecksumMode` on), falling back to `GetObjectAttributes` only for a multipart object the HEAD cannot answer. The version browser stops paging once the listing has moved past the key.
+- **Latency-bound work runs in parallel.** Headless recursive `cp` runs `transfer_workers` objects at once, a folder copy or move 8 server-side copies at once, and checksum lookups 8 at once. Marked files — copied, moved or pasted (`ops.Copy`), batch-renamed, restored from the trash, put in it by a safe delete, or moved back by an undo — go through `Model.TransferFiles` together: 8 copies at once with their listed sizes, a move's sources removed in `DeleteObjects` batches. One by one they cost a HEAD, a copy and a delete each, in sequence. Folders still go one at a time (each is already parallel inside), and a trash restore keeps two copies of one key in order. Bulk edits of a marked set (`ops.Batch`: storage class, Glacier restore requests, metadata and tags) have no bulk form in the S3 API — each object is a HEAD and a copy in place, a tag read and write, or a restore request — so they cannot cost fewer requests; they run `ops.BatchWorkers` (8) objects at once instead of one after another.
 
 Selection toggles (`ToggleSelectCurrent`, `SelectAllVisible`, `ClearSelection`), the live filter and the sort keys call `renderList()` directly, avoiding a redundant `List` round-trip on every Space / `/` / `s` press. `Refresh` (`r`/F5) is the one binding that deliberately goes back to the network via `updateList()`. All cursor/list reads now happen **inside** that closure, on the UI goroutine (this also removed the earlier off-goroutine read of list state).
 
@@ -744,16 +744,21 @@ the writes that deliberately do not are listed at the end of this section.
 - **What already exists.** `model.Conflicts` answers per key, and picks the
   cheaper question. Folder candidates get a `MaxKeys=1` listing each — "is
   anything under this prefix" is the whole question, and enumerating the prefix
-  would be the same answer at arbitrary cost. Plain keys up to
-  `conflictHeadLimit` (32) are probed with concurrent `HeadObject`s, so a
-  one-key rename never triggers a recursive listing of a folder that could hold
-  a million objects. Only a larger batch falls back to listing the candidates'
-  `CommonPrefix` once and intersecting. That order matters: the common prefix
-  of keys sitting at the bucket *root* is empty, so a naive
-  listing-for-everything would have enumerated an entire bucket to check a
-  handful of names. `CommonPrefix` cuts at a "/" so it is always a real prefix —
-  the property that every key stays under it is what makes the single listing
-  sound.
+  would be the same answer at arbitrary cost. Plain keys (`conflictingFiles`)
+  take the cheapest answer that stays bounded however big the destination is.
+  Fewer than `conflictHeadLimit` (12) are probed with concurrent `HeadObject`s,
+  so a one-key rename never lists a folder that could hold a million objects —
+  and from about twelve keys one listing page is cheaper than the HEADs on AWS,
+  where a LIST is billed like twelve of them. A larger batch lists the keys'
+  longest common prefix once (a copied folder's destination subtree, a batch of
+  renamed names sharing a stem) and intersects. Every listing is capped at the
+  pages the keys could fill plus two (`conflictListPages`): past that the prefix
+  holds far more than the candidates — the bucket root, a parent full of other
+  folders — and the scan moves on to one delimited listing per parent folder of
+  just the names' stem, capped the same way, then HEADs for whatever no listing
+  answered. The scan used to list the candidates' common prefix in full past 32
+  keys, so renaming a few dozen files at the root of a large bucket listed the
+  whole bucket, and a rename inside a folder listed every subfolder under it.
 - **The decision.** Overwrite / Skip existing / Cancel, where "Skip existing"
   appears only when it would leave something to do (skipping every candidate
   is Cancel with extra steps). The chosen skip set is a set of *destination

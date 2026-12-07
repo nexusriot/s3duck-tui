@@ -420,3 +420,108 @@ func (m cancelOnCall) MoveKeys(ctx context.Context, a, b *model.Object, srcKey, 
 	}
 	return m.inner.MoveKeys(ctx, a, b, srcKey, dstKey, isFolder, skip, progress)
 }
+
+// filesMover is a fakeMover that also takes files in one TransferFiles call.
+type filesMover struct {
+	fakeMover
+	batches [][]model.FileMove
+	moves   []bool
+}
+
+func (m *filesMover) TransferFiles(ctx context.Context, _, _ *model.Object, files []model.FileMove,
+	move bool, done func(string, error)) map[string]error {
+	m.mu.Lock()
+	m.batches = append(m.batches, files)
+	m.moves = append(m.moves, move)
+	m.mu.Unlock()
+	errs := map[string]error{}
+	for _, f := range files {
+		err := m.failFor[f.Src]
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			errs[f.Src] = err
+		}
+		if done != nil {
+			done(f.Src, err)
+		}
+	}
+	return errs
+}
+
+// With a mover that can, a selection's files go out in one TransferFiles call
+// — with their listed sizes, a skipped file left out — while folders still go
+// one MoveKeys each; the ledger, the undo record and the retry set come out
+// as the per-item path would make them.
+func TestCopySendsFilesAsOneBatch(t *testing.T) {
+	mv := &filesMover{fakeMover: fakeMover{failFor: map[string]error{"from/bad.txt": errors.New("denied")}}}
+	sized := file("a.txt")
+	sized.Size, sized.SizeKnown = 42, true
+	c := newCopy(&mv.fakeMover, sized, file("b.txt"), file("bad.txt"), file("kept.txt"), folder("docs"))
+	c.Mover = mv
+	c.Move = true
+	c.Skip = map[string]bool{"to/kept.txt": true}
+	var moved []Transfer
+	c.OnMoved = func(m []Transfer) { moved = m }
+
+	res := c.Run(context.Background(), &recorder{})
+
+	if len(mv.batches) != 1 || !mv.moves[0] {
+		t.Fatalf("TransferFiles calls = %d (move %v), want one move", len(mv.batches), mv.moves)
+	}
+	var got []string
+	for _, f := range mv.batches[0] {
+		got = append(got, f.Src+">"+f.Dst)
+	}
+	if strings.Join(got, ",") != "from/a.txt>to/a.txt,from/b.txt>to/b.txt,from/bad.txt>to/bad.txt" {
+		t.Errorf("batch = %v", got)
+	}
+	if b := mv.batches[0]; b[0].Size != 42 || b[1].Size != model.SizeUnknown {
+		t.Errorf("sizes = %d, %d; want the listed 42 and unknown", b[0].Size, b[1].Size)
+	}
+	if k := mv.dstKeys(); len(k) != 1 || k[0] != "to/docs/" {
+		t.Errorf("per-item calls = %v, want only the folder", k)
+	}
+	if res.Done != 3 || res.Failed() != 1 || res.Canceled {
+		t.Errorf("result = %+v, want 3 done (2 files + folder), 1 failed", res)
+	}
+	if len(moved) != 3 {
+		t.Errorf("moved = %d, want 3", len(moved))
+	}
+	for _, m := range moved {
+		if m.SrcKey == "from/a.txt" && (!m.SizeKnown || m.Size != 42) {
+			t.Errorf("a.txt's move record lost its size (%d, %v): the undo would HEAD it", m.Size, m.SizeKnown)
+		}
+	}
+	if res.Retry == nil {
+		t.Fatal("no retry for the failed file")
+	}
+	if items := res.Retry.(*Copy).Items; len(items) != 1 || items[0].ShortName != "bad.txt" {
+		t.Errorf("retry items = %+v", items)
+	}
+}
+
+// A single file is not worth a batch: it takes the per-item path.
+func TestCopyLoneFileIsNotBatched(t *testing.T) {
+	mv := &filesMover{}
+	c := newCopy(&mv.fakeMover, file("a.txt"), folder("docs"))
+	c.Mover = mv
+	c.Run(context.Background(), &recorder{})
+	if len(mv.batches) != 0 || len(mv.dstKeys()) != 2 {
+		t.Errorf("batches %d, per-item %v", len(mv.batches), mv.dstKeys())
+	}
+}
+
+// A cancel during the batch is a cancel, not a list of failures to retry.
+func TestCopyBatchCancelIsNotFailure(t *testing.T) {
+	mv := &filesMover{}
+	c := newCopy(&mv.fakeMover, file("a.txt"), file("b.txt"), folder("docs"))
+	c.Mover = mv
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := c.Run(ctx, &recorder{})
+	if !res.Canceled || res.Failed() != 0 || res.Retry != nil {
+		t.Errorf("result = %+v", res)
+	}
+}
