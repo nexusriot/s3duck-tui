@@ -188,7 +188,9 @@ func PlanTwoWay(local, remote []model.SyncEntry, base Base, policy ConflictPolic
 		plan.Ops = append(plan.Ops, TwoWayOp{Op{Kind: kind, Rel: rel, Bytes: bytes, Reason: why}, Upload})
 	}
 	down := func(rel string, kind OpKind, bytes int64, why string) {
-		plan.Ops = append(plan.Ops, TwoWayOp{Op{Kind: kind, Rel: rel, Bytes: bytes, Reason: why}, Download})
+		// The remote entry's ETag rides along so the download pins to the
+		// listed version without a HEAD.
+		plan.Ops = append(plan.Ops, TwoWayOp{Op{Kind: kind, Rel: rel, Bytes: bytes, Reason: why, ETag: R[rel].ETag}, Download})
 	}
 	// conflict settles or records a path both sides changed. l and r are
 	// the sides' entries; a missing side is a deletion.

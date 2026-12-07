@@ -10,12 +10,14 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/nexusriot/s3duck-tui/internal/cli"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/ops"
 	"github.com/nexusriot/s3duck-tui/internal/qrterm"
 )
 
@@ -196,11 +198,66 @@ type failures struct {
 }
 
 func (f *failures) add(r *runner, label string, err error) {
+	r.outMu.Lock()
+	defer r.outMu.Unlock()
 	f.n++
 	if f.first == nil {
 		f.first = err
 	}
-	fmt.Fprintf(r.env.Stderr, "failed: %s: %s\n", label, explain(err))
+	line := fmt.Sprintf("failed: %s: %s", label, explain(err))
+	if r.ttyErr {
+		line = escapeLines(line)
+	}
+	fmt.Fprintln(r.env.Stderr, line)
+}
+
+// workers is how many objects a recursive cp moves at once: the profile's
+// transfer_workers, else the TUI's download width. Objects are independent,
+// so a run of many small files is bound by round trips, not bandwidth.
+func (r *runner) workers() int {
+	w := r.prof.TransferWorkers
+	if w <= 0 {
+		w = ops.DownloadWorkers
+	}
+	if w > 16 {
+		w = 16
+	}
+	return w
+}
+
+// each runs fn(i) for i in [0, n) on r.workers() goroutines. It stops
+// handing out work once ctx is done and returns ctx's error then; fn reports
+// its own failures.
+func (r *runner) each(ctx context.Context, n int, fn func(i int)) error {
+	sem := make(chan struct{}, r.workers())
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			fn(i)
+		}(i)
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+// existing lists every key under prefix once, for -n on a recursive copy:
+// one listing page per thousand keys instead of a HEAD per object.
+func (r *runner) existing(ctx context.Context, bucket *model.Object, prefix string) (map[string]bool, error) {
+	set := map[string]bool{}
+	err := r.mdl.ListObjectsStream(ctx, prefix, bucket, func(page []s3t.Object, _ int) bool {
+		for _, o := range page {
+			set[aws(o.Key)] = true
+		}
+		return true
+	})
+	return set, err
 }
 
 func (f *failures) err(total int) error {
@@ -242,16 +299,23 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 		if key == "" || strings.HasSuffix(key, "/") {
 			key += filepath.Base(local)
 		}
-		return r.uploadOne(ctx, bucket, local, key)
+		return r.uploadOne(ctx, bucket, local, key, nil)
 	}
 	if !r.o.recursive {
 		return usagef("%s is a directory (use -r)", local)
 	}
 	prefix := asFolder(u.Key)
-	var files []string
+	var files, emptyDirs []string
 	err = filepath.WalkDir(local, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		// An empty directory has no file to carry it, so it is kept as a
+		// folder marker ("dir/"), as the TUI's upload keeps it.
+		if d.IsDir() && p != local {
+			if ents, rerr := os.ReadDir(p); rerr == nil && len(ents) == 0 {
+				emptyDirs = append(emptyDirs, p)
+			}
 		}
 		// Regular files only: symlinks are not followed (a loop, or a link
 		// out of the tree, is never what "copy this directory" meant) — but
@@ -269,28 +333,51 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 	if err != nil {
 		return err
 	}
-	var f failures
-	for _, p := range files {
-		if err := ctx.Err(); err != nil {
+	var taken map[string]bool
+	if r.o.noClobber {
+		if taken, err = r.existing(ctx, bucket, prefix); err != nil {
 			return err
-		}
-		rel, _ := filepath.Rel(local, p)
-		key := prefix + filepath.ToSlash(rel)
-		if err := r.uploadOne(ctx, bucket, p, key); err != nil {
-			f.add(r, p, err)
 		}
 	}
-	return f.err(len(files))
+	var f failures
+	for _, p := range emptyDirs {
+		rel, _ := filepath.Rel(local, p)
+		key := prefix + filepath.ToSlash(rel) + "/"
+		if taken[key] {
+			continue
+		}
+		if err := r.mdl.CreateFolder(&key, bucket); err != nil {
+			f.add(r, p, err)
+			continue
+		}
+		r.note("folder: %s", cli.FormatS3URI(*bucket.Key, key))
+	}
+	if err := r.each(ctx, len(files), func(i int) {
+		p := files[i]
+		rel, _ := filepath.Rel(local, p)
+		key := prefix + filepath.ToSlash(rel)
+		if err := r.uploadOne(ctx, bucket, p, key, taken); err != nil && ctx.Err() == nil {
+			f.add(r, p, err)
+		}
+	}); err != nil {
+		return err
+	}
+	return f.err(len(files) + len(emptyDirs))
 }
 
-func (r *runner) uploadOne(ctx context.Context, bucket *model.Object, local, key string) error {
+// uploadOne uploads local to key. taken is the destination's keys when the
+// caller listed them for -n; nil means "ask S3" (a single-file copy).
+func (r *runner) uploadOne(ctx context.Context, bucket *model.Object, local, key string, taken map[string]bool) error {
 	uri := cli.FormatS3URI(*bucket.Key, key)
 	if r.o.noClobber {
-		taken, err := r.exists(ctx, bucket, key)
-		if err != nil {
-			return err
+		exists := taken[key]
+		if taken == nil {
+			var err error
+			if exists, err = r.exists(ctx, bucket, key); err != nil {
+				return err
+			}
 		}
-		if taken {
+		if exists {
 			r.note("skip: %s exists", uri)
 			return nil
 		}
@@ -370,10 +457,14 @@ func (r *runner) download(ctx context.Context, u cli.S3URI, local string) error 
 	}
 
 	prefix := asFolder(u.Key)
-	var keys []string
+	var keys, markers []string
 	err := r.mdl.ListObjectsStream(ctx, prefix, bucket, func(page []s3t.Object, _ int) bool {
 		for _, o := range page {
-			if k := aws(o.Key); k != "" && !strings.HasSuffix(k, "/") {
+			switch k := aws(o.Key); {
+			case k == "":
+			case strings.HasSuffix(k, "/"):
+				markers = append(markers, k)
+			default:
 				keys = append(keys, k)
 			}
 		}
@@ -382,24 +473,40 @@ func (r *runner) download(ctx context.Context, u cli.S3URI, local string) error 
 	if err != nil {
 		return err
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(markers) == 0 {
 		return fmt.Errorf("nothing under %s", cli.FormatS3URI(u.Bucket, prefix))
 	}
 	var f failures
-	for _, k := range keys {
-		if err := ctx.Err(); err != nil {
-			return err
+	// A folder marker becomes a directory, so an empty folder survives the
+	// round trip; the prefix's own marker is the destination itself.
+	for _, k := range markers {
+		tail := strings.TrimSuffix(strings.TrimPrefix(k, prefix), "/")
+		if tail == "" {
+			continue
 		}
-		rel, err := safeRel(strings.TrimPrefix(k, prefix))
+		rel, err := safeRel(tail)
 		if err != nil {
 			f.add(r, k, err)
 			continue
 		}
-		if err := r.downloadOne(ctx, bucket, k, filepath.Join(local, rel)); err != nil {
+		if err := os.MkdirAll(filepath.Join(local, rel), 0o755); err != nil {
 			f.add(r, k, err)
 		}
 	}
-	return f.err(len(keys))
+	if err := r.each(ctx, len(keys), func(i int) {
+		k := keys[i]
+		rel, err := safeRel(strings.TrimPrefix(k, prefix))
+		if err != nil {
+			f.add(r, k, err)
+			return
+		}
+		if err := r.downloadOne(ctx, bucket, k, filepath.Join(local, rel)); err != nil && ctx.Err() == nil {
+			f.add(r, k, err)
+		}
+	}); err != nil {
+		return err
+	}
+	return f.err(len(keys) + len(markers))
 }
 
 // downloadOne writes one object to target through a temp file in the same
@@ -452,14 +559,20 @@ func (r *runner) copyRemote(ctx context.Context, su, du cli.S3URI) error {
 	srcB := model.BucketObject(su.Bucket)
 	dstB := r.enter(du.Bucket)
 
+	// taken is the destination's keys, listed once for a recursive -n; nil
+	// means ask S3 about the one key.
+	var taken map[string]bool
 	one := func(srcKey, dstKey string, size int64) error {
 		uri := cli.FormatS3URI(du.Bucket, dstKey)
 		if r.o.noClobber {
-			taken, err := r.exists(ctx, dstB, dstKey)
-			if err != nil {
-				return err
+			exists := taken[dstKey]
+			if taken == nil {
+				var err error
+				if exists, err = r.exists(ctx, dstB, dstKey); err != nil {
+					return err
+				}
 			}
-			if taken {
+			if exists {
 				r.note("skip: %s exists", uri)
 				return nil
 			}
@@ -509,14 +622,19 @@ func (r *runner) copyRemote(ctx context.Context, su, du cli.S3URI) error {
 	if len(items) == 0 {
 		return fmt.Errorf("nothing under %s", cli.FormatS3URI(su.Bucket, srcPrefix))
 	}
-	var f failures
-	for _, it := range items {
-		if err := ctx.Err(); err != nil {
+	if r.o.noClobber {
+		if taken, err = r.existing(ctx, dstB, dstPrefix); err != nil {
 			return err
 		}
-		if err := one(it.key, dstPrefix+strings.TrimPrefix(it.key, srcPrefix), it.size); err != nil {
+	}
+	var f failures
+	if err := r.each(ctx, len(items), func(i int) {
+		it := items[i]
+		if err := one(it.key, dstPrefix+strings.TrimPrefix(it.key, srcPrefix), it.size); err != nil && ctx.Err() == nil {
 			f.add(r, it.key, err)
 		}
+	}); err != nil {
+		return err
 	}
 	return f.err(len(items))
 }
@@ -562,21 +680,27 @@ func (r *runner) rm(ctx context.Context) error {
 	if prefix == "" {
 		return fmt.Errorf("refusing to empty the whole bucket %s from the command line", u.Bucket)
 	}
-	n := 0
+	// One listing serves both the count and the delete: the keys it saw are
+	// the ones removed, in DeleteObjects batches of a thousand.
+	var keys []string
 	err = r.mdl.ListObjectsStream(ctx, prefix, bucket, func(page []s3t.Object, _ int) bool {
-		n += len(page)
+		for _, o := range page {
+			if k := aws(o.Key); k != "" {
+				keys = append(keys, k)
+			}
+		}
 		return true
 	})
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if len(keys) == 0 {
 		return fmt.Errorf("nothing under %s", cli.FormatS3URI(u.Bucket, prefix))
 	}
-	if err := r.mdl.Delete(ctx, &prefix, bucket); err != nil {
+	if err := r.mdl.DeleteKeys(ctx, bucket, keys); err != nil {
 		return err
 	}
-	r.note("delete: %d objects under %s", n, cli.FormatS3URI(u.Bucket, prefix))
+	r.note("delete: %d objects under %s", len(keys), cli.FormatS3URI(u.Bucket, prefix))
 	return nil
 }
 

@@ -3,9 +3,12 @@ package headless
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -442,5 +445,139 @@ func TestRecursiveUploadNamesSkippedSymlinks(t *testing.T) {
 	// -q silences the note like any other progress line.
 	if res := run(t, "cp", "-c", conf, "-q", "-r", dir, "s3://b/u/"); res.stderr != "" {
 		t.Errorf("-q: %q", res.stderr)
+	}
+}
+
+// A recursive copy with -n lists the destination once instead of asking
+// about every key, and rm -r deletes what one listing found: the round trips
+// a run costs are part of what it promises.
+func TestRecursiveCommandsListOnce(t *testing.T) {
+	f := newFakeS3(t, "b")
+	conf := writeConfig(t, prof("only", f.srv.URL))
+	up := t.TempDir()
+	for i := 0; i < 20; i++ {
+		_ = os.WriteFile(filepath.Join(up, fmt.Sprintf("f%02d.txt", i)), []byte("x"), 0o600)
+	}
+	if res := run(t, "cp", "-c", conf, "-q", "-r", up, "s3://b/up/"); res.code != 0 {
+		t.Fatalf("upload: %+v", res)
+	}
+	f.resetCalls()
+	if res := run(t, "cp", "-c", conf, "-q", "-r", "-n", up, "s3://b/up/"); res.code != 0 {
+		t.Fatalf("upload -n: %+v", res)
+	}
+	if h, p := f.count("HEAD"), f.count("PUT"); h != 0 || p != 0 {
+		t.Errorf("upload -n over an identical tree: %d HEAD, %d PUT; want 0 and 0 (one listing)", h, p)
+	}
+	f.resetCalls()
+	if res := run(t, "cp", "-c", conf, "-q", "-r", "-n", "s3://b/up/", "s3://b/copy/"); res.code != 0 {
+		t.Fatalf("s3 copy -n: %+v", res)
+	}
+	if h := f.count("HEAD"); h != 0 {
+		t.Errorf("s3 copy -n: %d HEAD; want 0", h)
+	}
+	if c := f.count("COPY"); c != 20 {
+		t.Errorf("s3 copy -n: %d COPY; want 20", c)
+	}
+	f.resetCalls()
+	if res := run(t, "rm", "-c", conf, "-q", "-r", "s3://b/up/"); res.code != 0 {
+		t.Fatalf("rm -r: %+v", res)
+	}
+	if l, d := f.count("LIST"), f.count("BULKDELETE"); l != 1 || d != 1 {
+		t.Errorf("rm -r of 20 keys: %d LIST, %d DeleteObjects; want 1 and 1", l, d)
+	}
+	if len(f.keys("b")) != 20 {
+		t.Errorf("left %v; want only copy/", f.keys("b"))
+	}
+}
+
+// An empty directory survives a recursive upload and download as a folder
+// marker, as it does through the TUI.
+func TestRecursiveCopyKeepsEmptyDirectories(t *testing.T) {
+	f := newFakeS3(t, "b")
+	conf := writeConfig(t, prof("only", f.srv.URL))
+	up := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(up, "empty", "deeper"), 0o755)
+	_ = os.WriteFile(filepath.Join(up, "a.txt"), []byte("a"), 0o600)
+	if res := run(t, "cp", "-c", conf, "-q", "-r", up, "s3://b/t/"); res.code != 0 {
+		t.Fatalf("upload: %+v", res)
+	}
+	if _, ok := f.get("b", "t/empty/deeper/"); !ok {
+		t.Errorf("no marker for the empty directory: %v", f.keys("b"))
+	}
+	if _, ok := f.get("b", "t/empty/"); ok {
+		t.Errorf("a non-empty directory got a marker: %v", f.keys("b"))
+	}
+	down := t.TempDir()
+	if res := run(t, "cp", "-c", conf, "-q", "-r", "s3://b/t/", down); res.code != 0 {
+		t.Fatalf("download: %+v", res)
+	}
+	if st, err := os.Stat(filepath.Join(down, "empty", "deeper")); err != nil || !st.IsDir() {
+		t.Errorf("the empty directory did not come back: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(down, "a.txt")); string(b) != "a" {
+		t.Errorf("a.txt = %q", b)
+	}
+}
+
+// A recursive copy moves several objects at once (transfer_workers), and
+// every one of them still arrives.
+func TestRecursiveCopyRunsInParallel(t *testing.T) {
+	f := newFakeS3(t, "b")
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	f.hold = func(r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Has("list-type") {
+			return
+		}
+		mu.Lock()
+		inFlight++
+		if inFlight > peak {
+			peak = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+	}
+	for i := 0; i < 12; i++ {
+		f.put("b", fmt.Sprintf("p/k%02d", i), fmt.Sprintf("v%d", i))
+	}
+	conf := writeConfig(t, prof("only", f.srv.URL, "transfer_workers", 3))
+	down := t.TempDir()
+	if res := run(t, "cp", "-c", conf, "-q", "-r", "s3://b/p/", down); res.code != 0 {
+		t.Fatalf("download: %+v", res)
+	}
+	for i := 0; i < 12; i++ {
+		if b, _ := os.ReadFile(filepath.Join(down, fmt.Sprintf("k%02d", i))); string(b) != fmt.Sprintf("v%d", i) {
+			t.Errorf("k%02d = %q", i, b)
+		}
+	}
+	if peak < 2 || peak > 3 {
+		t.Errorf("peak concurrent GETs = %d; want 2..3 (transfer_workers 3)", peak)
+	}
+}
+
+// A key carrying an escape sequence is shown escaped, never interpreted:
+// printed to a terminal it could rewrite the user's screen.
+func TestEscapeControls(t *testing.T) {
+	cases := map[string]string{
+		"plain/ünï 😀.txt":    "plain/ünï 😀.txt",
+		"esc-\x1b[31mred":    `esc-\x1b[31mred`,
+		"new\nline\ttab\x7f": `new\nline\ttab\x7f`,
+		"c1-\u009b31m":       `c1-\x9b31m`,
+	}
+	for in, want := range cases {
+		if got := escapeControls(in); got != want {
+			t.Errorf("escapeControls(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := escapeLines("plan:\n  upload \x1b]0;pwned\x07"); got != "plan:\n  upload \\x1b]0;pwned\\x07" {
+		t.Errorf("escapeLines = %q", got)
+	}
+	// Not a terminal (a pipe, a buffer): the key is written exactly.
+	r := &runner{}
+	if got := r.outText("a\x1bb"); got != "a\x1bb" {
+		t.Errorf("outText to a non-terminal = %q", got)
 	}
 }

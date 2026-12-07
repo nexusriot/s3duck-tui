@@ -56,7 +56,7 @@ func (r *runner) sync(ctx context.Context) error {
 	}
 	plan := syncer.Plan(src, dst, spec.Del)
 	if r.o.dryRun {
-		fmt.Fprintln(r.env.Stdout, syncer.PlanText(spec.Dir, spec.SrcLabel(), spec.DstLabel(), plan, len(plan)))
+		fmt.Fprintln(r.env.Stdout, r.outLines(syncer.PlanText(spec.Dir, spec.SrcLabel(), spec.DstLabel(), plan, len(plan))))
 		return nil
 	}
 	r.note("%s", syncer.PlanText(spec.Dir, spec.SrcLabel(), spec.DstLabel(), plan, syncer.PlanRows))
@@ -81,7 +81,7 @@ func (r *runner) syncTwoWay(ctx context.Context, spec syncer.Spec) error {
 	}
 	plan := syncer.PlanTwoWay(local, remoteEntries, base, spec.Conflicts, spec.Del)
 	if r.o.dryRun {
-		fmt.Fprintln(r.env.Stdout, syncer.TwoWayPlanText(spec.LocalDir, remote, plan, len(plan.Ops)+len(plan.Conflicts)))
+		fmt.Fprintln(r.env.Stdout, r.outLines(syncer.TwoWayPlanText(spec.LocalDir, remote, plan, len(plan.Ops)+len(plan.Conflicts))))
 		return nil
 	}
 	r.note("%s", syncer.TwoWayPlanText(spec.LocalDir, remote, plan, syncer.PlanRows))

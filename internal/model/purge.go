@@ -50,10 +50,12 @@ func (m *Model) ListVersionsUnder(ctx context.Context, bucket *Object, prefix st
 			Prefix:          aws.String(prefix),
 			KeyMarker:       keyMarker,
 			VersionIdMarker: versionMarker,
+			EncodingType:    s3t.EncodingTypeUrl,
 		})
 		if err != nil {
 			return err
 		}
+		decodeVersions(page)
 		refs := make([]VersionRef, 0, len(page.Versions)+len(page.DeleteMarkers))
 		for _, v := range page.Versions {
 			refs = append(refs, VersionRef{
@@ -157,6 +159,23 @@ func (m *Model) DeleteVersions(ctx context.Context, bucket *Object, refs []Versi
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	bulk := refs[:0:0]
+	for _, r := range refs {
+		if !xmlUnsafe(r.Key) {
+			bulk = append(bulk, r)
+			continue
+		}
+		id := s3t.ObjectIdentifier{Key: aws.String(r.Key)}
+		if r.VersionID != "" {
+			id.VersionId = aws.String(r.VersionID)
+		}
+		if derr := m.deleteOne(ctx, *bucket.Key, id); derr != nil {
+			failures = append(failures, VersionFailure{Ref: r, Err: derr})
+			continue
+		}
+		deleted++
+	}
+	refs = bulk
 	const maxDelete = 1000
 	for i := 0; i < len(refs); i += maxDelete {
 		if err := ctx.Err(); err != nil {

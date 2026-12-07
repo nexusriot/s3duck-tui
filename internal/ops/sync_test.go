@@ -394,3 +394,44 @@ func TestSyncAfterSeesTheOutcomeAndReportsItsError(t *testing.T) {
 		t.Errorf("retry %+v", res.Retry)
 	}
 }
+
+// Batchable deletes go to DeleteBatch in one call, after every write; a
+// failure it reports is ledgered against its unit, the rest succeed, the
+// non-batchable delete still runs through Apply, and a retry re-batches
+// exactly the failed delete under its original index.
+func TestSyncBatchesDeletes(t *testing.T) {
+	s, h := newSync(write("upload a", 1), del("delete x"), del("delete y"), del("delete local"), del("delete z"))
+	var calls [][]int
+	s.Batchable = func(i int) bool { return s.Units[i].Label != "delete local" }
+	s.DeleteBatch = func(_ context.Context, idx []int) map[int]error {
+		calls = append(calls, slices.Clone(idx))
+		if len(h.seen()) == 0 {
+			t.Error("deletes ran before the write")
+		}
+		for _, i := range idx {
+			if s.Units[i].Label == "delete y" {
+				return map[int]error{i: errors.New("AccessDenied")}
+			}
+		}
+		return nil
+	}
+	res := s.Run(context.Background(), &recorder{})
+	if len(calls) != 1 || !slices.Equal(calls[0], []int{1, 2, 4}) {
+		t.Fatalf("DeleteBatch calls = %v, want one with [1 2 4]", calls)
+	}
+	if got := h.seen(); !slices.Equal(got, []string{"upload a", "delete local"}) {
+		t.Errorf("Apply ran %v, want the write and the non-batchable delete", got)
+	}
+	if res.Done != 4 || res.Failed() != 1 || res.Failures[0].Label != "delete y" {
+		t.Fatalf("result = %+v", res)
+	}
+	if res.Retry == nil {
+		t.Fatal("no retry for the failed delete")
+	}
+	calls = nil
+	s2 := res.Retry.(*Sync)
+	s2.Run(context.Background(), &recorder{})
+	if len(calls) != 1 || !slices.Equal(calls[0], []int{2}) {
+		t.Errorf("retry DeleteBatch calls = %v, want [[2]] (the original index)", calls)
+	}
+}

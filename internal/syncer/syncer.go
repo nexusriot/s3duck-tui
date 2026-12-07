@@ -67,6 +67,9 @@ type Op struct {
 	Kind  OpKind
 	Rel   string
 	Bytes int64
+	// ETag is the source entry's, when the source is remote: a download pins
+	// to it (If-Match) without a HEAD to learn it.
+	ETag string
 	// Reason explains an update in the plan preview ("size 10 B → 12 B").
 	Reason string
 }
@@ -104,7 +107,7 @@ func Plan(src, dst []model.SyncEntry, del bool) []Op {
 		srcSeen[s.Rel] = true
 		d, ok := dstByRel[s.Rel]
 		if !ok {
-			creates = append(creates, Op{Kind: Create, Rel: s.Rel, Bytes: s.Size})
+			creates = append(creates, Op{Kind: Create, Rel: s.Rel, Bytes: s.Size, ETag: s.ETag})
 			continue
 		}
 		// Content comparison wins when it is available on both sides.
@@ -117,6 +120,7 @@ func Plan(src, dst []model.SyncEntry, del bool) []Op {
 					Kind:   Update,
 					Rel:    s.Rel,
 					Bytes:  s.Size,
+					ETag:   s.ETag,
 					Reason: fmt.Sprintf("content differs (%s)", sa),
 				})
 				continue
@@ -127,6 +131,7 @@ func Plan(src, dst []model.SyncEntry, del bool) []Op {
 				Kind:   Update,
 				Rel:    s.Rel,
 				Bytes:  s.Size,
+				ETag:   s.ETag,
 				Reason: fmt.Sprintf("size %s → %s", humanize.IBytes(uint64(d.Size)), humanize.IBytes(uint64(s.Size))),
 			})
 			continue
@@ -136,6 +141,7 @@ func Plan(src, dst []model.SyncEntry, del bool) []Op {
 				Kind:   Update,
 				Rel:    s.Rel,
 				Bytes:  s.Size,
+				ETag:   s.ETag,
 				Reason: "source is newer",
 			})
 		}
@@ -509,17 +515,19 @@ func DropTrash(entries []model.SyncEntry, prefix, trash string) []model.SyncEntr
 	return out
 }
 
-// CommonRels returns the paths present on both sides — the only ones a
-// checksum comparison can say anything about. A path missing at the
-// destination is already a create; hashing it would be work for no decision.
+// CommonRels returns the paths present on both sides with the same size —
+// the only ones a checksum comparison can say anything about. A path missing
+// at the destination is already a create, and one whose sizes differ is
+// already an update: hashing either would cost a request (and, locally, a
+// full read) for no decision.
 func CommonRels(src, dst []model.SyncEntry) []string {
-	in := make(map[string]bool, len(dst))
+	size := make(map[string]int64, len(dst))
 	for _, e := range dst {
-		in[e.Rel] = true
+		size[e.Rel] = e.Size
 	}
 	var out []string
 	for _, e := range src {
-		if in[e.Rel] {
+		if n, ok := size[e.Rel]; ok && n == e.Size {
 			out = append(out, e.Rel)
 		}
 	}
@@ -645,7 +653,7 @@ func ApplyOp(ctx context.Context, mdl *model.Model, spec Spec, op Op, onProgress
 		// lets the model swap it atomically once the download succeeded —
 		// pre-removing it here used to destroy the local copy even when the
 		// transfer then failed or was canceled.
-		_, err := mdl.DownloadTarget(ctx, model.DownloadTarget{Key: spec.SrcPrefix + op.Rel, Size: op.Bytes},
+		_, err := mdl.DownloadTarget(ctx, model.DownloadTarget{Key: spec.SrcPrefix + op.Rel, Size: op.Bytes, ETag: op.ETag},
 			spec.SrcPrefix, spec.LocalDir, spec.SrcBucket.Key, true, func(written, _ int64, _ string) {
 				onProgress(written)
 			})

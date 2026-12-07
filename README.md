@@ -10,9 +10,9 @@ Features
 
 - Multiple profiles: static keys, `~/.aws` profiles (SSO, assume-role), anonymous access
 - Browse, filter and search buckets; streamed listings that stay responsive on huge prefixes
-- Parallel, resumable downloads and uploads with progress, ETA and a background transfer queue
+- Downloads (parallel, resumable from 8 MiB) and uploads with progress, ETA and a background transfer queue
 - Copy / move / rename (cross-bucket and cross-profile), dual-pane Midnight Commander–style layout
-- Sync in any direction (including two-way) with a mandatory dry-run plan; saved jobs
+- Sync in any direction (including two-way) with a dry-run plan (always shown in the TUI); saved jobs
 - Versions, metadata, tags, storage classes, Glacier restores, presigned links (with QR codes)
 - Preview (text, JSON, CSV, archives, logs, images), edit in `$EDITOR`, diffs
 - Safe delete (trash), read-only profiles, undo, activity log
@@ -65,7 +65,6 @@ Documentation
 
 - [docs/CONFIGURING.md](docs/CONFIGURING.md) — command line, headless commands, profile options, keymap, themes, custom commands, sync jobs, hotkeys
 - [docs/DESIGN.md](docs/DESIGN.md) — architecture, packages, concurrency, testing, building and packaging, full feature reference
-- [docs/ROADMAP.md](docs/ROADMAP.md) — planned work and known issues
 - [docs/REFACTOR.md](docs/REFACTOR.md) — refactoring notes and rationale
 
 License

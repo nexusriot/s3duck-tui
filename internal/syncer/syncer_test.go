@@ -441,6 +441,12 @@ func TestCommonRels(t *testing.T) {
 	if CommonRels(src, nil) != nil {
 		t.Error("no destination means nothing in common")
 	}
+	// A size difference already decides the path: no checksum is fetched.
+	sized := CommonRels([]model.SyncEntry{{Rel: "same", Size: 3}, {Rel: "grew", Size: 4}},
+		[]model.SyncEntry{{Rel: "same", Size: 3}, {Rel: "grew", Size: 3}})
+	if len(sized) != 1 || sized[0] != "same" {
+		t.Errorf("CommonRels with a size change = %v, want [same]", sized)
+	}
 }
 
 func TestPlanSyncChecksumComparison(t *testing.T) {
@@ -520,5 +526,20 @@ func TestExcludedMatchesTopLevelDirectory(t *testing.T) {
 	}
 	if Excluded("build", ms) {
 		t.Error(`a FILE named build is not the directory "build/"`)
+	}
+}
+
+// A planned create or update carries the source's ETag, so a download pins
+// to the listed version without asking for it with a HEAD.
+func TestPlanCarriesSourceETag(t *testing.T) {
+	src := []model.SyncEntry{{Rel: "new", Size: 1, ETag: "e1"}, {Rel: "grown", Size: 5, ETag: "e2"}}
+	dst := []model.SyncEntry{{Rel: "grown", Size: 4}}
+	plan := Plan(src, dst, false)
+	got := map[string]string{}
+	for _, op := range plan {
+		got[op.Rel] = op.ETag
+	}
+	if got["new"] != "e1" || got["grown"] != "e2" {
+		t.Errorf("plan ETags = %v", got)
 	}
 }

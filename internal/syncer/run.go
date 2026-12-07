@@ -57,7 +57,32 @@ func Operation(mdl *model.Model, spec Spec, plan []Op, o RunOptions) *ops.Sync {
 		Apply: func(ctx context.Context, i int, onProgress func(written int64)) error {
 			return ApplyOp(ctx, mdl, spec, plan[i], onProgress)
 		},
+		Batchable: func(i int) bool {
+			return plan[i].Kind == Delete && spec.Dir != Download
+		},
+		DeleteBatch: func(ctx context.Context, idx []int) map[int]error {
+			return deleteRemote(ctx, mdl, spec.DstBucket, spec.DstPrefix, idx, func(i int) string { return plan[i].Rel })
+		},
 	}
+}
+
+// deleteRemote deletes the remote side of plan entries idx in DeleteObjects
+// batches, mapping per-key failures back onto entry indexes: a sync that
+// removes a thousand extraneous objects costs one request, not a thousand.
+func deleteRemote(ctx context.Context, mdl *model.Model, bucket *model.Object, prefix string, idx []int, rel func(int) string) map[int]error {
+	keys := make([]string, len(idx))
+	byKey := make(map[string]int, len(idx))
+	for n, i := range idx {
+		keys[n] = prefix + rel(i)
+		byKey[keys[n]] = i
+	}
+	out := map[int]error{}
+	for k, err := range mdl.DeleteKeysEach(ctx, bucket, keys) {
+		if i, ok := byKey[k]; ok {
+			out[i] = err
+		}
+	}
+	return out
 }
 
 // TwoWayOperation turns a reviewed two-way plan into the runner's operation,
@@ -96,6 +121,13 @@ func TwoWayOperation(mdl *model.Model, spec Spec, plan TwoWayPlan, base Base, lo
 				return ApplyOp(ctx, mdl, upSpec, op.Op, onProgress)
 			}
 			return ApplyOp(ctx, mdl, downSpec, op.Op, onProgress)
+		},
+		// Only deletes on S3 batch; a local delete is a file removal.
+		Batchable: func(i int) bool {
+			return plan.Ops[i].Kind == Delete && plan.Ops[i].Dir == Upload
+		},
+		DeleteBatch: func(ctx context.Context, idx []int) map[int]error {
+			return deleteRemote(ctx, mdl, upSpec.DstBucket, upSpec.DstPrefix, idx, func(i int) string { return plan.Ops[i].Rel })
 		},
 		After: func(ctx context.Context, res ops.Result) error {
 			if res.Canceled {

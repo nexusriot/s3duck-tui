@@ -215,13 +215,19 @@ func Parse(args []string) (Options, error) {
 	return o, nil
 }
 
+// Subcommands are the headless command names, in the order the help lists
+// them. They live here rather than in internal/headless because cli must not
+// import anything that talks to S3, and both packages need the list: headless
+// to dispatch, cli to say where a misplaced one goes.
+var Subcommands = []string{"ls", "cat", "cp", "mv", "rm", "presign", "stat", "du", "find", "sync"}
+
 // isSubcommand reports whether word is one of the headless commands, for the
-// error that says where it goes. The list is the headless package's; it is
-// repeated here because cli must not import anything that talks to S3.
+// error that says where it goes.
 func isSubcommand(word string) bool {
-	switch word {
-	case "ls", "cat", "cp", "rm", "presign":
-		return true
+	for _, c := range Subcommands {
+		if c == word {
+			return true
+		}
 	}
 	return false
 }

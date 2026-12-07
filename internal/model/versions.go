@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 // ObjectVersion is one entry in an object's version history. A delete marker is
@@ -72,10 +73,12 @@ func (m *Model) ListVersions(ctx context.Context, bucket *Object, key string) ([
 			Prefix:          aws.String(key),
 			KeyMarker:       keyMarker,
 			VersionIdMarker: versionMarker,
+			EncodingType:    s3t.EncodingTypeUrl,
 		})
 		if err != nil {
 			return nil, err
 		}
+		decodeVersions(page)
 
 		for _, v := range page.Versions {
 			if aws.ToString(v.Key) != key {
@@ -103,6 +106,13 @@ func (m *Model) ListVersions(ctx context.Context, bucket *Object, key string) ([
 		}
 
 		if !page.IsTruncated {
+			break
+		}
+		// Versions come back ordered by key, and the prefix also matches
+		// every longer key ("app.log" → "app.log.1", "app.log.2", …). Once
+		// the listing has moved past this key there is nothing more of it to
+		// find: paging on would read every sibling's history for nothing.
+		if next := aws.ToString(page.NextKeyMarker); next != "" && next > key {
 			break
 		}
 		// A truncated page whose continuation markers are missing, or are the

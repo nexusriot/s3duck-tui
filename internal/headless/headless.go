@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nexusriot/s3duck-tui/internal/cli"
@@ -26,8 +27,10 @@ import (
 	"github.com/nexusriot/s3duck-tui/internal/syncer"
 )
 
-// Commands are the subcommand names, in the order the help lists them.
-var Commands = []string{"ls", "cat", "cp", "mv", "rm", "presign", "stat", "du", "find", "sync"}
+// Commands are the subcommand names, in the order the help lists them. The
+// list is owned by internal/cli, which also needs it and may not import this
+// package.
+var Commands = cli.Subcommands
 
 // IsCommand reports whether word names a subcommand. A subcommand is always
 // the first argument; a location argument for the TUI is an s3:// URI, so the
@@ -285,7 +288,8 @@ func Run(prog, cmd string, args []string, env Env) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	r := &runner{prog: prog, cmd: cmd, o: o, env: env}
+	r := &runner{prog: prog, cmd: cmd, o: o, env: env,
+		ttyOut: isTerminal(env.Stdout), ttyErr: isTerminal(env.Stderr)}
 	if err := r.run(ctx); err != nil {
 		// Ctrl-C surfaces as whatever call it cut short ("context
 		// canceled", "upload canceled for …"); say what happened instead.
@@ -317,6 +321,12 @@ type runner struct {
 	// region is the bucket the client was last pointed at, so a command
 	// touching one bucket resolves its region once.
 	region string
+	// ttyOut / ttyErr say stdout / stderr are terminals, where names are
+	// printed with control characters escaped (see terminal.go).
+	ttyOut, ttyErr bool
+	// outMu serialises stderr lines and failure counts: a recursive cp moves
+	// several objects at once.
+	outMu sync.Mutex
 }
 
 func (r *runner) run(ctx context.Context) error {
@@ -404,7 +414,13 @@ func (r *runner) refuseWrite(what string) error {
 // only the data.
 func (r *runner) note(format string, a ...any) {
 	if !r.o.quiet {
-		fmt.Fprintf(r.env.Stderr, format+"\n", a...)
+		line := fmt.Sprintf(format, a...)
+		if r.ttyErr {
+			line = escapeLines(line)
+		}
+		r.outMu.Lock()
+		fmt.Fprintln(r.env.Stderr, line)
+		r.outMu.Unlock()
 	}
 }
 

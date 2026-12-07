@@ -50,7 +50,8 @@ The command comes first; its flags may come before or after the operands.
 The profile is chosen as for the TUI (`--profile`, or the only one there
 is), and everything it says applies: credentials, the throughput cap,
 Content-Type detection, encryption and checksums on writes, and the
-read-only flag, which refuses `cp` to S3, `rm` and `presign --put`.
+read-only flag, which refuses `cp` to S3 (local → S3 and S3 → S3), `mv`,
+`rm`, `presign --put`, and any `sync` that writes to S3 (S3 → local is allowed).
 
 - `ls` without a location lists buckets; with one it lists that folder
   (`PRE name/` for folders, then date, size and name), or the object itself
@@ -65,9 +66,13 @@ read-only flag, which refuses `cp` to S3, `rm` and `presign --put`.
   destination ending in `/`, or an existing directory, keeps the source's
   name. Downloads go through a temp file renamed into place when complete, and
   a key whose name would leave the target directory (`../x`) is refused.
-  Destinations are replaced unless `-n`. A failure in a recursive copy is
-  reported and the rest carry on; the exit status says it failed.
-- `rm` deletes one object, or with `-r` everything under a folder; never a
+  Destinations are replaced unless `-n` (a recursive `-n` lists the
+  destination once rather than asking about every key). A recursive copy
+  moves `transfer_workers` objects at a time (default 4), keeps empty
+  directories as folder markers (and recreates them on the way back), and
+  reports a failure and carries on; the exit status says it failed.
+- `rm` deletes one object, or with `-r` everything under a folder (one
+  listing, then DeleteObjects in batches of a thousand); never a
   whole bucket. On a safe-delete profile it refuses without `--permanent`,
   since the trash is the TUI's and nothing here moves into it.
 - `presign` prints a GET link (or, `--put`, an upload link), 1 hour by
@@ -93,8 +98,9 @@ read-only flag, which refuses `cp` to S3, `rm` and `presign --put`.
   two-way runs of the same pair. The plan goes to stderr and is applied at
   once; `--dry-run` prints it on stdout and changes nothing. `--delete`
   removes what the source lacks (only after every copy succeeded; on a
-  two-way run it propagates deletions), and on a safe-delete profile also
-  needs `--permanent`, since sync's deletions bypass the trash. `--exclude`
+  two-way run it propagates deletions), and on a safe-delete profile a sync
+  that deletes on S3 (anything but S3 → local) also needs `--permanent`,
+  since sync's deletions bypass the trash. `--exclude`
   takes the filter's syntax and may be repeated; `--conflicts` is `leave`
   (default), `newer`, `local` or `remote`. `--job NAME` runs a job saved from
   the TUI's sync form with its own settings; `--jobs` lists them (name,
@@ -106,7 +112,12 @@ read-only flag, which refuses `cp` to S3, `rm` and `presign --put`.
 Results go to stdout and progress lines to stderr (`-q` silences them). An
 S3 failure is reported by what it means (`s3://b/k: no such object`, `no such
 bucket`, `access denied (needs s3:GetObject; …)`), not as the SDK's request-ID line.
-Exit status 0 is success, 1 a failure, 2 a usage mistake. Ctrl+C cancels.
+Names printed to a terminal — keys in `ls`, `find`, `du`, `stat` and the
+progress lines — show control characters escaped (`\x1b`, `\n`), so a key
+holding an escape sequence cannot rewrite the screen; output to a pipe or a
+file, and `--json`, carry the exact key.
+Exit status 0 is success, 1 a failure, 2 a usage mistake; Ctrl+C cancels and
+exits 130 (`interrupted`).
 
 ### Notifications
 
@@ -126,7 +137,8 @@ bell and post a notification, chosen with `--notify` or `S3DUCK_NOTIFY`:
 
 Object names are stripped of control characters before they reach a
 notification, so a key cannot smuggle escape sequences to the terminal. The
-first failed `notify-send` is noted in the activity log.
+first failed notification command (`notify-send` / `osascript`) is noted in
+the activity log, as is `command` mode finding no such program.
 
 ## Configuration
 
@@ -147,7 +159,7 @@ Profiles live in `~/.config/s3duck-tui/config.json` as a JSON array of:
 }
 ```
 
-`region` is optional for non-AWS endpoints, and is what requests are signed with until a bucket is entered. Entering a bucket, on any endpoint, asks `GetBucketLocation` for that bucket's region and rebuilds the client for it (for an `amazonaws.com` URL, on the SDK's regional endpoint rather than `base_url`); the client keeps that region afterwards, bucket creation included. If the lookup fails, the client keeps the region it had and an error toast says so — on a backend without `GetBucketLocation`, at every bucket entry. `download_dir` is optional: without it `Ctrl+D` asks with a directory picker each time (an open local pane takes precedence either way), while verify (`V`, which looks for the local copy there), version downloads, Export list and the sync form's default use `~/Downloads`, and a new local pane opens there if it exists. A leading `~` is expanded to the user's home directory. `max_bytes_per_sec` (0 = unlimited) caps combined upload/download throughput. `bookmarks` are managed in-app (Ctrl+B), and `sync_jobs` from the sync form (see *Saved sync jobs*); all three are omitted from the file when unset. `session_token` is only needed for static temporary credentials and is easiest to obtain via **Ctrl+I → import from `~/.aws`** on the profiles screen; it is omitted when empty. Note that `secret_key` and `session_token` are stored in plaintext (the file is `0600`; the mode is re-applied at every start, so a hand-made file is tightened too). A `null` entry in the list is ignored.
+`region` is optional for non-AWS endpoints, and is what requests are signed with until a bucket is entered. Entering a bucket, on any endpoint, asks `GetBucketLocation` for that bucket's region (once per bucket while the profile is open; the answer is cached) and rebuilds the client for it when the region changed (for an `amazonaws.com` URL, on the SDK's regional endpoint rather than `base_url`); the client keeps that region afterwards, bucket creation included. If the lookup fails, the client keeps the region it had and an error toast says so — on a backend without `GetBucketLocation`, at every bucket entry. `download_dir` is optional: without it `Ctrl+D` asks with a directory picker each time (an open local pane takes precedence either way), while verify (`V`, which looks for the local copy there), version downloads, Export list and the sync form's default use `~/Downloads`, and a new local pane opens there if it exists. A leading `~` is expanded to the user's home directory. `max_bytes_per_sec` (0 = unlimited) caps combined upload/download throughput. `bookmarks` are managed in-app (Ctrl+B), and `sync_jobs` from the sync form (see *Saved sync jobs*); all three are omitted from the file when unset. `session_token` is only needed for static temporary credentials and is easiest to obtain via **Ctrl+I → import from `~/.aws`** on the profiles screen; it is omitted when empty. Note that `secret_key` and `session_token` are stored in plaintext (the file is `0600`; the mode is re-applied at every start, so a hand-made file is tightened too). A `null` entry in the list is ignored.
 
 ### Per-profile options (`o` on the profiles screen)
 
@@ -216,7 +228,8 @@ not on it: they are recorded automatically.
   and an SSE-KMS object's ETag are reported as not verifiable rather than as a
   mismatch.
 - **`transfer_workers`** is how many objects one download or one sync moves
-  at a time, from 1 to 16; omitted (or blank on the form) means 4. It widens
+  at a time, from 1 to 16 on the form (a larger value written into
+  `config.json` by hand is not capped); omitted (or blank on the form) means 4. It widens
   each job, not the queue — at most two jobs still move bytes at once — and
   `max_bytes_per_sec` still caps them all together. Past a dozen or so a single
   endpoint tends to answer with throttling rather than throughput.
@@ -392,9 +405,11 @@ values are in the environment as `S3DUCK_URI`, `S3DUCK_KEY`, … (plural ones
 one per line). `mode` is `terminal` (default: the TUI is suspended while it
 runs, then waits for Enter unless `"wait": false`), `background`, or
 `output` (shown in a dialog, up to 1 MiB). `"credentials": true` exports the
-profile's credentials as `AWS_*` variables (keys, or `AWS_PROFILE` for a
-profile that delegates to `~/.aws`, plus the endpoint for a non-AWS one) —
-off by default. `key` / `leader_key` bind it; a key taken from a built-in
+profile's credentials as `AWS_*` variables (keys and session token,
+`AWS_PROFILE` for a profile that delegates to `~/.aws`, or
+`AWS_NO_SIGN_REQUEST` for an anonymous one), plus
+`AWS_ENDPOINT_URL` / `AWS_ENDPOINT_URL_S3` for a non-AWS endpoint and
+`AWS_REGION` / `AWS_DEFAULT_REGION` when a region is set — off by default. `key` / `leader_key` bind it; a key taken from a built-in
 action is a startup warning, and the command wins. Every command is also in
 the palette (`Run: …`) and on `, !`. Temp downloads are removed on exit.
 

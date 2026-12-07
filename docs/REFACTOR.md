@@ -35,7 +35,7 @@ The refactor must preserve these, not disturb them:
 
 - `pkg/view` is genuinely business-logic-free. It stays as-is (it only moves).
 - `pkg/model` is a sane SDK wrapper, already split across ten focused files.
-- The pure-function extraction (`planSync`, `filterSortObjects`,
+- The pure-function extraction (`planSync` — now `syncer.Plan` — `filterSortObjects`,
   `deleteConfirmText`, `transferBadge`, `planCopyParts`, `ParseRestoreStatus`)
   is disciplined and yields 247 real unit tests.
 - `listing.go`, `opresult.go`, `notify.go` and `guard.go` are the right size and
@@ -462,7 +462,7 @@ hard logic is still untested.
 | Interfaces in the repo | 0 | 9 |
 | Tests | 247 | 425 |
 
-Recounted after the 2026-10-21 review's fixes; the version is still 0.10.2,
+A snapshot, not maintained: recounted after the 2026-10-21 review's fixes; the version is still 0.10.2,
 whose release read 4,020 lines, 29 fields and 184 methods in the first three
 rows. The growth is the 2026-10 reviews' fixes themselves — panes captured on
 the UI goroutine, the undo skip sets, `canMark`, `renderIfActive`, the
@@ -517,25 +517,30 @@ confirmed, never an input it re-derives that from.
 §3 sketched the target before any of it existed, and the code chose other
 names (or another shape) in a few places; §3 is left as it was written. The S3
 ports are `Fetcher`, `Pusher`, `Checker`, `FS` and `Gate` (`internal/ops/ports.go`)
-plus `Mover` (`internal/ops/copy.go`) and `Opener` (`internal/ops/archive.go`),
+plus `Mover` (`internal/ops/copy.go`), `Opener` (`internal/ops/archive.go`) and
+`VersionDeleter` (`internal/ops/purge.go`),
 not `Lister`/`Putter`. The operations are `ops.Download`, `ops.Upload`,
-`ops.Copy`, `ops.Sync` and `ops.Archive`, not `DownloadOp` and friends. The shell hands back a `*shell.Layer`, not a `Handle`, and
+`ops.Copy`, `ops.Sync`, `ops.Archive`, `ops.Batch` and `ops.Purge`, not
+`DownloadOp` and friends. The shell hands back a `*shell.Layer`, not a `Handle`, and
 `shell.Toast` takes a primitive rather than (kind, header, body). A pane is
 entered with `Pane.Enter(bucket, path, restore)`, not `Navigate`, and
 `Pane.Snapshot` returns `[]*model.Object` — there is no `PaneView`. The keymap
 lives in `internal/controller/keymap.go`, not under `config/`; and `session`
-depends on `internal/model` (for the object type), not on nothing.
+depends on `internal/model` (for the object type) and `internal/config` (the
+profile in `Pane.Conn`), not on nothing.
 
 ### What is still open
 
-- **Five flows are converted; five still open-code the pipeline.**
-  `Download`, `Upload`, `Copy`/`Move`, `Sync` and `Archive` are
+- **Seven flows are converted; six still open-code the pipeline.**
+  `Download`, `Upload`, `Copy`/`Move`, `Sync` (one- and two-way, through
+  `internal/syncer`), `Archive`, `Batch` (bulk storage class, restore and
+  metadata/tag edits) and `Purge` are
   `ops.Operation`s — `Archive` was written as one from the start, which is the
   shape working as intended: it got the confirmation, the queue, Background,
   Cancel and the failure ledger without adding a line of UI code. Still
-  open-coding what the Runner owns: `runCrossCopy` (221 lines),
+  open-coding what the Runner owns: `runCrossCopy` (264 lines),
   `runBatchRename` (84), `runDelete` (77), `runUndo` (67) and
-  `runTrashRestore` (34). The pattern is established — each is a
+  `runTrashRestore` (35), plus the small `runUndelete`. The pattern is established — each is a
   `Describe`/`Run` pair plus a ten-line constructor — and `runUndo`,
   `runBatchRename` and `runTrashRestore` are all a loop of `MoveKeys` over
   explicit source→destination pairs: `ops.Copy` with per-item destinations and
@@ -543,12 +548,12 @@ depends on `internal/model` (for the object type), not on nothing.
   three types. `runCrossCopy` is the one that needs its own op: it streams
   bytes between two endpoints rather than asking one server to copy. The
   open-coded flows are also where the failure reporting is thinnest (no Retry
-  or Export on cross-profile copy or undo — ROADMAP.md, Hardening).
+  or Export on cross-profile copy or undo).
 - **`ui/screens` holds one screen.** The browser and the profiles screen still
   share one `tview.List` (what `c.browsing` distinguishes); separating them
   needs a render path that can target a pane rather than always "the active
   one" — which would also fix the inactive-pane column-layout limitation.
-- **The read-only guard is still 18 scattered `readOnlyBlocked` calls** in the
+- **The read-only guard is still a few dozen scattered `readOnlyBlocked` calls** in the
   controller, plus one inline check in `pickCrossDestination`
   (`internal/controller/crossprofile.go`) — the one write whose guard is about
   the *destination* profile rather than the open one. With `ops` in place it
@@ -561,4 +566,4 @@ depends on `internal/model` (for the object type), not on nothing.
   this is a consistency wart rather than a race.
 - **The integration CI job still does not run `-race`.**
 
-See the commit history on `refactor/architecture` for the per-phase diffs.
+See the "Architecture refactor (#19)" change on `main` for the diffs.

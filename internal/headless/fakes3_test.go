@@ -29,10 +29,40 @@ type fakeS3 struct {
 	// hold, when set, runs before each request is served (outside the
 	// lock): a test parks a request there to act while it is in flight.
 	hold func(*http.Request)
+	// calls counts requests by kind (see kind), so a test can pin how many
+	// round trips a command costs.
+	calls map[string]int
+}
+
+// kind names a request the way a bill does: HEAD, LIST, PUT, GET, DELETE,
+// BULKDELETE, COPY.
+func kind(r *http.Request) string {
+	q := r.URL.Query()
+	switch {
+	case r.Method == http.MethodGet && (q.Has("list-type") || q.Has("prefix") || q.Has("delimiter")):
+		return "LIST"
+	case r.Method == http.MethodPost && q.Has("delete"):
+		return "BULKDELETE"
+	case r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "":
+		return "COPY"
+	}
+	return r.Method
+}
+
+func (f *fakeS3) count(k string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[k]
+}
+
+func (f *fakeS3) resetCalls() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = map[string]int{}
 }
 
 func newFakeS3(t *testing.T, buckets ...string) *fakeS3 {
-	f := &fakeS3{buckets: map[string]map[string][]byte{}}
+	f := &fakeS3{buckets: map[string]map[string][]byte{}, calls: map[string]int{}}
 	for _, b := range buckets {
 		f.buckets[b] = map[string][]byte{}
 	}
@@ -129,6 +159,7 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls[kind(r)]++
 	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)
 	bucket := parts[0]
 	key := ""

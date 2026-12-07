@@ -202,6 +202,26 @@ type Model struct {
 	Downloader *s3m.Downloader
 	Cf         *Config
 	Limiter    *rateLimiter
+
+	// regions caches each bucket's region as GetBucketLocation reported it,
+	// and pinned is the region the current client was built for by
+	// RefreshClient ("" until the first entry): re-entering a bucket, or
+	// walking back and forth between two in one region, then costs no
+	// request and no client rebuild. Pointer-held so Model stays copyable.
+	regions *regionCache
+}
+
+type regionCache struct {
+	mu     sync.Mutex
+	byName map[string]string
+	pinned string
+}
+
+func (m *Model) regionCache() *regionCache {
+	if m.regions == nil {
+		m.regions = &regionCache{byName: map[string]string{}}
+	}
+	return m.regions
 }
 
 type progressReader struct {
@@ -463,16 +483,42 @@ func NewModel(cf Config) (*Model, error) {
 // mutating them on a failed lookup used to pin every later call — and even
 // CreateBucket — to a wrong us-east-1 default, turning one denied
 // s3:GetBucketLocation into a stream of baffling redirect errors.
+//
+// A bucket's region is looked up once per Model and cached; when it matches
+// the region the client is already pinned to, nothing is rebuilt. A rebuild
+// keeps the existing HTTP client (its pooled connections) and credentials
+// provider (its cache — an assume-role or SSO profile would otherwise go back
+// to STS on every bucket entry); only the region and endpoint change.
 func (m *Model) RefreshClient(bucket *string) error {
+	rc := m.regionCache()
+	name := aws.ToString(bucket)
+	rc.mu.Lock()
+	cached, known := rc.byName[name]
+	rc.mu.Unlock()
+
 	var region *string
-	var err error
-	if m.Cf.Anonymous {
-		region, err = m.bucketRegionUnsigned(bucket)
+	if known {
+		region = aws.String(cached)
 	} else {
-		region, err = m.GetBucketLocation(bucket)
+		var err error
+		if m.Cf.Anonymous {
+			region, err = m.bucketRegionUnsigned(bucket)
+		} else {
+			region, err = m.GetBucketLocation(bucket)
+		}
+		if err != nil {
+			return fmt.Errorf("resolving region of %s: %w", name, err)
+		}
+		rc.mu.Lock()
+		rc.byName[name] = aws.ToString(region)
+		rc.mu.Unlock()
 	}
-	if err != nil {
-		return fmt.Errorf("resolving region of %s: %w", aws.ToString(bucket), err)
+
+	rc.mu.Lock()
+	same := rc.pinned != "" && rc.pinned == aws.ToString(region)
+	rc.mu.Unlock()
+	if same {
+		return nil
 	}
 
 	cf := *m.Cf
@@ -481,10 +527,17 @@ func (m *Model) RefreshClient(bucket *string) error {
 	if err != nil {
 		return fmt.Errorf("rebuilding client for region %s: %w", aws.ToString(region), err)
 	}
+	if m.Config != nil {
+		cfg.HTTPClient = m.Config.HTTPClient
+		cfg.Credentials = m.Config.Credentials
+	}
 
 	m.Cf.Region = region
 	m.Client = s3.NewFromConfig(cfg)
 	m.Downloader = GetDownloader(m.Client)
+	rc.mu.Lock()
+	rc.pinned = aws.ToString(region)
+	rc.mu.Unlock()
 	return nil
 }
 
@@ -503,8 +556,9 @@ func (m *Model) ListObjectsStream(ctx context.Context, key string, bucket *Objec
 		ctx = context.Background()
 	}
 	input := &s3.ListObjectsV2Input{
-		Bucket: aws.String(*bucket.Key),
-		Prefix: aws.String(key),
+		Bucket:       aws.String(*bucket.Key),
+		Prefix:       aws.String(key),
+		EncodingType: s3t.EncodingTypeUrl,
 	}
 
 	total := 0
@@ -518,6 +572,7 @@ func (m *Model) ListObjectsStream(ctx context.Context, key string, bucket *Objec
 		if err != nil {
 			return err
 		}
+		decodeListV2(output)
 		// Refused before the page is handed on: every caller of the recursive
 		// listing either deletes or decides what to delete from it.
 		if truncatedWithoutToken(output, prevNext) {
@@ -627,9 +682,10 @@ func (m *Model) ListStream(ctx context.Context, path string, bucket *Object, onP
 		ctx = context.Background()
 	}
 	input := &s3.ListObjectsV2Input{
-		Bucket:    aws.String(*bucket.Key),
-		Delimiter: aws.String("/"),
-		Prefix:    aws.String(path),
+		Bucket:       aws.String(*bucket.Key),
+		Delimiter:    aws.String("/"),
+		Prefix:       aws.String(path),
+		EncodingType: s3t.EncodingTypeUrl,
 	}
 
 	total := 0
@@ -644,6 +700,7 @@ func (m *Model) ListStream(ctx context.Context, path string, bucket *Object, onP
 		if err != nil {
 			return err
 		}
+		decodeListV2(output)
 		// Unlike the recursive listing, this page is still worth showing —
 		// the browser marks the pane partial on ErrTruncatedListing — so the
 		// check reports after onPage below rather than before it.
@@ -837,6 +894,20 @@ func (m *Model) Delete(ctx context.Context, key *string, bucket *Object) error {
 	return m.deleteObjectIDs(ctx, bucket, objectIds)
 }
 
+// DeleteKeys removes exactly the given keys, in DeleteObjects batches of 1000
+// — for a caller that already listed what it deletes and should not pay for a
+// second listing.
+func (m *Model) DeleteKeys(ctx context.Context, bucket *Object, keys []string) error {
+	if bucket == nil || bucket.Key == nil {
+		return fmt.Errorf("bucket is nil")
+	}
+	ids := make([]s3t.ObjectIdentifier, 0, len(keys))
+	for _, k := range keys {
+		ids = append(ids, s3t.ObjectIdentifier{Key: aws.String(k)})
+	}
+	return m.deleteObjectIDs(ctx, bucket, ids)
+}
+
 // deleteObjectIDs removes the given objects in DeleteObjects batches of 1000
 // (the S3 API maximum), failing on the first per-key error the service reports.
 func (m *Model) deleteObjectIDs(ctx context.Context, bucket *Object, objectIds []s3t.ObjectIdentifier) error {
@@ -845,6 +916,13 @@ func (m *Model) deleteObjectIDs(ctx context.Context, bucket *Object, objectIds [
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	objectIds, single := splitXMLUnsafe(objectIds)
+	for _, id := range single {
+		if err := m.deleteOne(ctx, *bucket.Key, id); err != nil {
+			return fmt.Errorf("delete failed for %q: %w", aws.ToString(id.Key), err)
+		}
 	}
 
 	const maxDelete = 1000
@@ -948,11 +1026,13 @@ func (m *Model) ListMultipartUploads(bucket *Object) ([]MultipartUpload, error) 
 		return nil, fmt.Errorf("bucket is nil")
 	}
 	out, err := m.Client.ListMultipartUploads(context.TODO(), &s3.ListMultipartUploadsInput{
-		Bucket: aws.String(*bucket.Key),
+		Bucket:       aws.String(*bucket.Key),
+		EncodingType: s3t.EncodingTypeUrl,
 	})
 	if err != nil {
 		return nil, err
 	}
+	decodeUploads(out)
 	var ups []MultipartUpload
 	for _, u := range out.Uploads {
 		ups = append(ups, MultipartUpload{
@@ -1681,33 +1761,68 @@ func (m *Model) copyKeysTracked(
 		return nil, err
 	}
 
+	// Server-side copies move no bytes through this process: each is one
+	// round trip, so a folder of many small objects is bound by latency.
+	// folderCopyWorkers run at once. The first failure stops new copies from
+	// starting; copied lists exactly the sources that landed, which is what
+	// a move deletes and an undo replays.
 	total := len(objs)
-	var copied []string
+	var (
+		copied   []string
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	sem := make(chan struct{}, folderCopyWorkers)
 	for _, o := range objs {
 		if o.Key == nil {
 			continue
 		}
-		select {
-		case <-ctx.Done():
-			return copied, ctx.Err()
-		default:
+		mu.Lock()
+		stop := firstErr != nil
+		mu.Unlock()
+		if stop || ctx.Err() != nil {
+			break
 		}
 		newKey := remapKey(src, dst, *o.Key)
 		if skip[newKey] {
 			continue
 		}
-		// The listing already carries the size, so the copy never has to
-		// HeadObject to find out whether it must go multipart.
-		if err := m.CopyObjectSized(ctx, srcBucket, dstBucket, *o.Key, newKey, o.Size); err != nil {
-			return copied, fmt.Errorf("copy %s: %w", *o.Key, err)
-		}
-		copied = append(copied, *o.Key)
-		if progressCb != nil {
-			progressCb(len(copied), total, newKey)
-		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(key string, size int64, newKey string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			// The listing already carries the size, so the copy never has to
+			// HeadObject to find out whether it must go multipart.
+			err := m.CopyObjectSized(ctx, srcBucket, dstBucket, key, newKey, size)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("copy %s: %w", key, err)
+				}
+				return
+			}
+			copied = append(copied, key)
+			if progressCb != nil {
+				progressCb(len(copied), total, newKey)
+			}
+		}(*o.Key, o.Size, newKey)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return copied, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return copied, err
 	}
 	return copied, nil
 }
+
+// folderCopyWorkers bounds the server-side copies one folder copy or move
+// runs at once.
+const folderCopyWorkers = 8
 
 // MoveKeys copies srcKey (in srcBucket) to dstKey (in dstBucket) and then
 // deletes the source. Rename is a same-bucket move whose destination shares the

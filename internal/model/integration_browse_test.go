@@ -693,3 +693,36 @@ func TestIntegrationListStreamPagesIncrementally(t *testing.T) {
 		t.Error("a cancelled listing should report the cancellation")
 	}
 }
+
+// TestIntegrationDeleteKeysWithControlCharacters: a key holding an ESC lists
+// (URL-encoded) and must also delete. In a DeleteObjects body it cannot be
+// written, and MinIO answered such a batch with success while the object
+// stayed; the batch paths send it as its own DeleteObject.
+func TestIntegrationDeleteKeysWithControlCharacters(t *testing.T) {
+	m := testModel(t)
+	ctx := context.Background()
+	bucket := freshBucket(t, m, "s3duck-it-ctrl")
+	esc := "c/esc-\x1b[31mred.txt"
+
+	putObject(t, m, bucket, esc, "x")
+	putObject(t, m, bucket, "c/plain.txt", "y")
+	if got := keysUnder(t, m, bucket, "c/"); len(got) != 2 {
+		t.Fatalf("listing = %q, want the ESC key and plain.txt", got)
+	}
+	key := "c/"
+	if err := m.Delete(ctx, &key, bucket); err != nil {
+		t.Fatal(err)
+	}
+	if got := keysUnder(t, m, bucket, "c/"); len(got) != 0 {
+		t.Errorf("folder delete left %q", got)
+	}
+
+	putObject(t, m, bucket, esc, "x")
+	putObject(t, m, bucket, "c/plain.txt", "y")
+	if errs := m.DeleteKeysEach(ctx, bucket, []string{esc, "c/plain.txt"}); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if got := keysUnder(t, m, bucket, "c/"); len(got) != 0 {
+		t.Errorf("DeleteKeysEach left %q", got)
+	}
+}

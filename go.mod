@@ -18,6 +18,7 @@ require (
 	github.com/rivo/tview v0.0.0-20250501113434-0c592cd31026
 	golang.org/x/image v0.26.0
 	golang.org/x/sys v0.29.0
+	golang.org/x/term v0.28.0
 	rsc.io/qr v0.2.0
 )
 
@@ -38,6 +39,5 @@ require (
 	github.com/jmespath/go-jmespath v0.4.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.2.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
-	golang.org/x/term v0.28.0 // indirect
 	golang.org/x/text v0.24.0 // indirect
 )

@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -287,22 +288,82 @@ func (m *Model) VerifyLocalFile(ctx context.Context, bucket *Object, key, localP
 // content-compare mode. Keys whose checksum cannot be established are absent
 // from the result rather than present with an empty value, so the caller can
 // tell "no answer" from "the empty answer".
+//
+// It costs one request per key in the common case: a HEAD with ChecksumMode
+// carries the ETag, the encryption (to rule out an SSE-KMS ETag) and, where
+// the backend reports it, the stored checksum. Only an object the HEAD leaves
+// uncomparable — multipart with no checksum on the HEAD — is asked again
+// through GetObjectAttributes. Keys are resolved remoteChecksumWorkers at a
+// time: each answer is a small round trip, so a sync over many common files
+// is bound by latency, not bandwidth.
 func (m *Model) RemoteChecksums(ctx context.Context, bucket *Object, keys []string) (map[string]string, error) {
-	out := make(map[string]string, len(keys))
-	for _, k := range keys {
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		ci, err := m.ObjectChecksum(ctx, bucket, k)
-		if err != nil {
-			continue // a per-object failure degrades to size+mtime for that key
-		}
-		switch {
-		case ci.Algorithm != "" && !ci.Composite:
-			out[k] = ci.Algorithm + ":" + ci.Value
-		case ci.SinglePartETag:
-			out[k] = "MD5:" + ci.ETag
-		}
+	if bucket == nil || bucket.Key == nil {
+		return nil, fmt.Errorf("bucket is nil")
 	}
-	return out, nil
+	out := make(map[string]string, len(keys))
+	var mu sync.Mutex
+	sem := make(chan struct{}, remoteChecksumWorkers)
+	var wg sync.WaitGroup
+	for _, k := range keys {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(k string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ci, err := m.headChecksum(ctx, bucket, k)
+			if err != nil {
+				return // a per-object failure degrades to size+mtime for that key
+			}
+			var v string
+			switch {
+			case ci.Algorithm != "" && !ci.Composite:
+				v = ci.Algorithm + ":" + ci.Value
+			case ci.SinglePartETag:
+				v = "MD5:" + ci.ETag
+			default:
+				return
+			}
+			mu.Lock()
+			out[k] = v
+			mu.Unlock()
+		}(k)
+	}
+	wg.Wait()
+	return out, ctx.Err()
+}
+
+// remoteChecksumWorkers bounds RemoteChecksums' concurrent lookups.
+const remoteChecksumWorkers = 8
+
+// headChecksum is ObjectChecksum for bulk use: one HEAD (with ChecksumMode)
+// answers for single-part objects and for anything whose HEAD reports a
+// whole-object checksum; GetObjectAttributes is asked only when that leaves
+// nothing to compare.
+func (m *Model) headChecksum(ctx context.Context, bucket *Object, key string) (ChecksumInfo, error) {
+	h, err := m.Client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket:       aws.String(*bucket.Key),
+		Key:          aws.String(key),
+		ChecksumMode: s3t.ChecksumModeEnabled,
+	})
+	if err != nil {
+		return ChecksumInfo{}, err
+	}
+	ci := checksumFromETag(aws.ToString(h.ETag), h.ContentLength)
+	ci.Algorithm, ci.Value = pickChecksum(&s3t.Checksum{
+		ChecksumCRC32C: h.ChecksumCRC32C,
+		ChecksumCRC32:  h.ChecksumCRC32,
+		ChecksumSHA256: h.ChecksumSHA256,
+		ChecksumSHA1:   h.ChecksumSHA1,
+	})
+	if ci.Algorithm != "" {
+		ci.Composite = strings.Contains(ci.Value, "-") || isMultipartETag(ci.ETag)
+	}
+	ci.ruleOutKMS(string(h.ServerSideEncryption))
+	if (ci.Algorithm != "" && !ci.Composite) || ci.SinglePartETag || ci.KMSETag {
+		return ci, nil
+	}
+	return m.ObjectChecksum(ctx, bucket, key)
 }

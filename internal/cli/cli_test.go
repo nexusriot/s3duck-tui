@@ -144,9 +144,11 @@ func TestUsageErrorText(t *testing.T) {
 }
 
 func TestParsePointsMisplacedCommandsFirst(t *testing.T) {
-	_, err := Parse([]string{"-p", "prod", "ls"})
-	if err == nil || !strings.Contains(err.Error(), "must come first") {
-		t.Errorf("got %v", err)
+	for _, cmd := range Subcommands {
+		_, err := Parse([]string{"-p", "prod", cmd})
+		if err == nil || !strings.Contains(err.Error(), "must come first") {
+			t.Errorf("%s: got %v", cmd, err)
+		}
 	}
 	o, err := Parse([]string{"--theme", "gruvbox"})
 	if err != nil || o.Theme != "gruvbox" {

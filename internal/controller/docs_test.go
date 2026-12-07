@@ -198,48 +198,6 @@ func TestKeymapExampleActionsExist(t *testing.T) {
 	}
 }
 
-func TestRoadmapDoesNotPromiseWhatShipped(t *testing.T) {
-	// A roadmap that still lists a delivered feature is worse than no
-	// roadmap. These are the items this round closed; each names a symbol
-	// that now exists, so the check is against the code, not a date.
-	roadmap := readDoc(t, "docs/ROADMAP.md")
-	pending := roadmap[strings.Index(roadmap, "## Next"):]
-
-	shipped := map[string]string{
-		"Sync include/exclude globs":   "ApplyExcludes",
-		"Saved sync jobs":              "RunSyncJob",
-		"Read-only profile flag":       "readOnlyBlocked",
-		"OS keyring":                   "", // still open, must NOT be flagged
-		"Summary by storage class":     "classBreakdown",
-		"Post-transfer verify":         "VerifyLocalFile",
-		"Text preview via ranged GET":  "GetObjectHead",
-		"Anonymous profiles":           "publicBucketObjects",
-		"Presigned PUT":                "PresignPutURL",
-		"Copy `s3://` URI":             "CopyURI",
-		"Go-to-path jump":              "GoTo",
-		"CLI flags":                    "resolveLaunchProfile",
-		"Enable bucket versioning":     "SetBucketVersioning",
-		"Version-aware delete":         "DeleteVersions",
-		"Show deleted objects":         "FindDeleted",
-		"Bulk operations for metadata": "bulkMetaEdit",
-		"Reach a bucket by name":       "knownBuckets",
-		"Export listing to CSV":        "encodeRows",
-		"Download resume":              "downloadResumable",
-		"Dual panes on different":      "OpenProfileInOtherPane",
-		"Bucket policy viewer":         "summarizePolicy",
-		"Lifecycle rules viewer":       "summarizeLifecycle",
-		"reads any error as":           "classifyConfigErr",
-	}
-	for phrase, symbol := range shipped {
-		if symbol == "" {
-			continue
-		}
-		if strings.Contains(pending, phrase) {
-			t.Errorf("ROADMAP still lists %q as pending, but %s exists", phrase, symbol)
-		}
-	}
-}
-
 func TestGeneratedHelpLinesFitThePanel(t *testing.T) {
 	// The hotkey panel is 76 columns wide including borders (view.helpWidth),
 	// and word wrap is deliberately off inside it — a line that overflows is
@@ -291,7 +249,7 @@ var docPathsNotExpectedToExist = map[string]bool{
 // points at moved.
 func TestDocsOnlyNameFilesThatExist(t *testing.T) {
 	checked := 0
-	for _, name := range []string{"README.md", "docs/CONFIGURING.md", "docs/DESIGN.md", "docs/REFACTOR.md", "docs/ROADMAP.md"} {
+	for _, name := range []string{"README.md", "docs/CONFIGURING.md", "docs/DESIGN.md", "docs/REFACTOR.md"} {
 		doc := readDoc(t, name)
 		seen := map[string]bool{}
 		for _, m := range docPathRe.FindAllStringSubmatch(doc, -1) {
@@ -306,7 +264,7 @@ func TestDocsOnlyNameFilesThatExist(t *testing.T) {
 			}
 		}
 	}
-	// A guard that matches nothing passes forever. ROADMAP.md legitimately
+	// A guard that matches nothing passes forever. README.md legitimately
 	// names no paths, so the floor is across the set rather than per file.
 	if checked < 10 {
 		t.Errorf("only %d repository paths found across the docs; the regex has stopped matching", checked)

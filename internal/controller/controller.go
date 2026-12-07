@@ -601,10 +601,44 @@ func (c *Controller) runDelete(targets []deleteTarget, bucket *model.Object) {
 		res := newOpResult("Delete")
 		canceled := false
 
+		// Marked files (not folders, not buckets, not a trash move) go out in
+		// DeleteObjects batches of a thousand rather than one request each;
+		// a failure is still reported against its own key.
+		batched := map[string]bool{}
+		if trash == "" {
+			var keys []string
+			for _, t := range targets {
+				if !t.isBucket && !t.isFolder {
+					keys = append(keys, t.key)
+				}
+			}
+			if len(keys) > 1 {
+				c.shell.Do(func() {
+					progress.SetText(fmt.Sprintf("Deleting\n%d files", len(keys)))
+				})
+				errs := mdl.DeleteKeysEach(ctx, bucket, keys)
+				for _, t := range targets {
+					if t.isBucket || t.isFolder {
+						continue
+					}
+					batched[t.key] = true
+					if err, bad := errs[t.key]; bad {
+						res.fail(retryItem{label: t.key, target: t}, err)
+						continue
+					}
+					res.ok()
+					pane.Unselect(t.name)
+				}
+			}
+		}
+
 		for i, t := range targets {
 			if ctx.Err() != nil {
 				canceled = true
 				break
+			}
+			if batched[t.key] && !t.isBucket && !t.isFolder {
+				continue
 			}
 			i, t := i, t
 			c.shell.Do(func() {
@@ -766,6 +800,11 @@ func resolveTargets(ctx context.Context, mdl *model.Model, bucket *model.Object,
 		objs, size, err := mdl.ResolveDownloadObjects(ctx, *val.FullPath, val.Ot == model.Folder, val.Size, bucket)
 		if err != nil {
 			return nil, 0, err
+		}
+		// A single object carries the ETag the listing showed: a resumable
+		// download pins to it instead of asking with a HEAD first.
+		if val.Ot != model.Folder && len(objs) == 1 && val.Etag != nil {
+			objs[0].ETag = strings.Trim(*val.Etag, `"`)
 		}
 		all = append(all, objs...)
 		total += size
@@ -1230,6 +1269,14 @@ func lessBySortKey(a, b *model.Object, key sortKey) (less, tie bool) {
 // error look like navigation being dead. Both callers run on background
 // goroutines, so c.error is called directly.
 func (c *Controller) findBucketByName(ctx context.Context, pane *session.Pane, name string) *model.Object {
+	// The bucket list on screen is the one the user picked from: entering a
+	// bucket from it needs no second ListBuckets. Only a name it does not
+	// hold (a go-to, a bookmark, a restored session) asks the server.
+	for _, v := range pane.Buckets() {
+		if v != nil && v.Key != nil && *v.Key == name {
+			return v
+		}
+	}
 	mdl := c.clientFor(pane)
 	// An anonymous profile cannot list buckets at all, so the bucket named by
 	// a location or a bookmark is taken at its word: whether it exists — and

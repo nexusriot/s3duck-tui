@@ -55,6 +55,14 @@ type Sync struct {
 	// and simply never calls it.
 	Apply func(ctx context.Context, i int, onProgress func(written int64)) error
 
+	// DeleteBatch, when set, deletes several units in one go — S3's
+	// DeleteObjects takes a thousand keys per request — and reports an error
+	// per unit it could not delete (a unit absent from the result succeeded).
+	// Batchable says which delete units it can take; the rest, and every
+	// write, still go through Apply.
+	DeleteBatch func(ctx context.Context, idx []int) map[int]error
+	Batchable   func(i int) bool
+
 	// After, when set, runs once the plan has been applied (or has failed or
 	// been cancelled), still inside the job, with the outcome. A two-way sync
 	// records what both sides now hold here. An error is reported as one
@@ -124,6 +132,7 @@ func (s *Sync) apply(ctx context.Context, rep Reporter, led *ledger) {
 	case ctx.Err() != nil:
 		led.cancel()
 	case writesFailed == 0:
+		deletes = s.runBatchDeletes(ctx, rep, led, tracker, deletes)
 		s.runPhase(ctx, rep, led, tracker, deletes)
 	case len(deletes) > 0:
 		led.fail(fmt.Sprintf("%d delete(s) skipped", len(deletes)),
@@ -132,6 +141,46 @@ func (s *Sync) apply(ctx context.Context, rep Reporter, led *ledger) {
 	if ctx.Err() != nil {
 		led.cancel()
 	}
+}
+
+// runBatchDeletes hands every batchable delete to DeleteBatch at once and
+// returns the units it did not take. Deletes move no bytes, so there is
+// nothing to show within the batch: each unit is ledgered as it is answered.
+func (s *Sync) runBatchDeletes(ctx context.Context, rep Reporter, led *ledger, tracker *syncProgress, deletes []IndexedUnit) []IndexedUnit {
+	if s.DeleteBatch == nil || s.Batchable == nil || len(deletes) == 0 || ctx.Err() != nil {
+		return deletes
+	}
+	var batch, rest []IndexedUnit
+	for _, d := range deletes {
+		if s.Batchable(d.Index) {
+			batch = append(batch, d)
+		} else {
+			rest = append(rest, d)
+		}
+	}
+	if len(batch) == 0 {
+		return rest
+	}
+	idx := make([]int, len(batch))
+	for i, d := range batch {
+		idx[i] = d.Index
+	}
+	errs := s.DeleteBatch(ctx, idx)
+	for _, d := range batch {
+		tracker.finish(d.Index)
+		if err, bad := errs[d.Index]; bad {
+			tracker.done(0)
+			if ctx.Err() != nil {
+				continue
+			}
+			led.fail(d.Unit.Label, err)
+			continue
+		}
+		led.ok(d.Unit.Bytes, false)
+		tracker.done(d.Unit.Bytes)
+		rep.Progress(tracker.sample(d, 0))
+	}
+	return rest
 }
 
 // runPhase applies one group through a bounded pool. Operations within a phase
@@ -229,6 +278,23 @@ func (s *Sync) withRetry(res Result) Result {
 	next.TotalBytes = 0 // recomputed from the surviving units
 	next.Apply = func(ctx context.Context, i int, onProgress func(int64)) error {
 		return apply(ctx, origin[i], onProgress)
+	}
+	if s.DeleteBatch != nil && s.Batchable != nil {
+		batch, batchable := s.DeleteBatch, s.Batchable
+		next.Batchable = func(i int) bool { return batchable(origin[i]) }
+		next.DeleteBatch = func(ctx context.Context, idx []int) map[int]error {
+			orig := make([]int, len(idx))
+			back := make(map[int]int, len(idx))
+			for n, i := range idx {
+				orig[n] = origin[i]
+				back[origin[i]] = i
+			}
+			out := map[int]error{}
+			for o, err := range batch(ctx, orig) {
+				out[back[o]] = err
+			}
+			return out
+		}
 	}
 	res.Retry = &next
 	return res

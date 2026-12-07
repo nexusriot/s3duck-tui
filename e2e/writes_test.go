@@ -317,3 +317,32 @@ func TestSyncUploadMirrorsAndSparesExcludesAndTrash(t *testing.T) {
 		".s3duck-trash/20260101-000000/gone.txt": "in the trash",
 	})
 }
+
+// Deleting several marked files (and a folder alongside them) removes exactly
+// those: the files go out in one DeleteObjects batch, the folder through its
+// own listing, and an unmarked sibling with a similar name survives.
+func TestDeleteMarkedFilesAndAFolder(t *testing.T) {
+	s := newStore(t)
+	s.put("a.txt", "a")
+	s.put("b c.txt", "b")
+	s.put("d+e.txt", "d")
+	s.put("keep.txt", "k")
+	s.put("dir/x.txt", "x")
+	h := newHome(t)
+	h.writeProfiles(h.profile(s.name, ""))
+
+	u := startTUI(t, h)
+	u.openProfile(s.name, "")
+	u.waitFor("a.txt", "keep.txt", "dir/")
+	for _, k := range []string{"a.txt", "b c.txt", "d+e.txt", "dir/"} {
+		u.highlight(k)
+		u.press("Space")
+	}
+	u.press("DC")
+	u.waitFor("Delete 4 item(s)?")
+	u.press("Enter") // OK
+	u.waitFor("Delete complete.")
+	u.press("Enter")
+
+	s.expect("", map[string]string{"keep.txt": "k"})
+}

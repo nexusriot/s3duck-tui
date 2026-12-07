@@ -192,3 +192,28 @@ func TestSyncGuardsAndMistakes(t *testing.T) {
 		}
 	}
 }
+
+// A sync's deletes on S3 go out as one DeleteObjects request, not one DELETE
+// per key: forty stale keys cost one round trip.
+func TestSyncDeleteIsBatched(t *testing.T) {
+	f := newFakeS3(t, "data")
+	conf := writeConfig(t, prof("only", f.srv.URL))
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{"keep.txt": "k"})
+	if res := run(t, "sync", "-c", conf, src, "s3://data/site/"); res.code != 0 {
+		t.Fatalf("upload: %+v", res)
+	}
+	for i := 0; i < 40; i++ {
+		f.put("data", "site/stale/"+strings.Repeat("x", i+1), "x")
+	}
+	f.resetCalls()
+	if res := run(t, "sync", "-c", conf, "--delete", src, "s3://data/site/"); res.code != 0 {
+		t.Fatalf("delete run: %+v", res)
+	}
+	if b, d := f.count("BULKDELETE"), f.count("DELETE"); b != 1 || d != 0 {
+		t.Errorf("40 deletes: %d DeleteObjects, %d DELETE; want 1 and 0", b, d)
+	}
+	if got := strings.Join(f.keys("data"), ","); got != "site/keep.txt" {
+		t.Errorf("left %s", got)
+	}
+}

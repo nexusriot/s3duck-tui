@@ -43,7 +43,7 @@ func (r *runner) emit(rec any, format string, a ...any) {
 		r.writeJSON(rec, false)
 		return
 	}
-	fmt.Fprintf(r.env.Stdout, format, a...)
+	fmt.Fprintf(r.env.Stdout, format, r.safeArgs(a)...)
 }
 
 // emitObject is emit for one listed object, the shape `ls -r` and find share.
@@ -288,7 +288,7 @@ func (r *runner) stat(ctx context.Context) error {
 	w := r.env.Stdout
 	line := func(label, v string) {
 		if v != "" {
-			fmt.Fprintf(w, "%-14s %s\n", label+":", v)
+			fmt.Fprintf(w, "%-14s %s\n", label+":", r.outText(v))
 		}
 	}
 	line("URI", rec.URI)
@@ -462,9 +462,9 @@ func (r *runner) du(ctx context.Context) error {
 		return strconv.FormatInt(n, 10)
 	}
 	for _, e := range rep.Folders {
-		fmt.Fprintf(r.env.Stdout, "%12s %10d  %s\n", size(e.Size), e.Objects, e.URI)
+		fmt.Fprintf(r.env.Stdout, "%12s %10d  %s\n", size(e.Size), e.Objects, r.outText(e.URI))
 	}
-	fmt.Fprintf(r.env.Stdout, "%12s %10d  %s  (total)\n", size(rep.Total.Size), rep.Total.Objects, rep.Total.URI)
+	fmt.Fprintf(r.env.Stdout, "%12s %10d  %s  (total)\n", size(rep.Total.Size), rep.Total.Objects, r.outText(rep.Total.URI))
 	if len(rep.Classes) > 1 {
 		for _, c := range rep.Classes {
 			fmt.Fprintf(r.env.Stdout, "%12s %10d    %s\n", size(c.Size), c.Objects, c.Class)

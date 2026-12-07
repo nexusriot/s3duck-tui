@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
 
@@ -252,6 +253,54 @@ func (m *Model) UploadReader(ctx context.Context, body io.Reader, key string, bu
 		return err
 	}
 	return nil
+}
+
+// DeleteKeysEach removes the given keys in DeleteObjects batches of 1000 and
+// reports per key: the result holds an error for each key that was not
+// deleted, and nothing for the ones that were. Like DeleteKey it refuses a
+// prefix-like key rather than letting a sync delete reach a folder marker it
+// did not plan. A batch whose request fails marks every key in it.
+func (m *Model) DeleteKeysEach(ctx context.Context, bucket *Object, keys []string) map[string]error {
+	errs := map[string]error{}
+	if bucket == nil || bucket.Key == nil {
+		for _, k := range keys {
+			errs[k] = fmt.Errorf("bucket is nil")
+		}
+		return errs
+	}
+	var ids []s3t.ObjectIdentifier
+	for _, k := range keys {
+		if k == "" || strings.HasSuffix(k, "/") {
+			errs[k] = fmt.Errorf("refusing to delete prefix-like key %q", k)
+			continue
+		}
+		ids = append(ids, s3t.ObjectIdentifier{Key: aws.String(k)})
+	}
+	ids, single := splitXMLUnsafe(ids)
+	for _, id := range single {
+		if err := m.deleteOne(ctx, *bucket.Key, id); err != nil {
+			errs[aws.ToString(id.Key)] = err
+		}
+	}
+	const maxDelete = 1000
+	for i := 0; i < len(ids); i += maxDelete {
+		end := min(i+maxDelete, len(ids))
+		batch := ids[i:end]
+		out, err := m.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(*bucket.Key),
+			Delete: &s3t.Delete{Objects: batch, Quiet: true},
+		})
+		if err != nil {
+			for _, id := range batch {
+				errs[aws.ToString(id.Key)] = err
+			}
+			continue
+		}
+		for _, e := range out.Errors {
+			errs[aws.ToString(e.Key)] = fmt.Errorf("%s: %s", aws.ToString(e.Code), aws.ToString(e.Message))
+		}
+	}
+	return errs
 }
 
 // DeleteKey removes a single object. Unlike Delete it never treats a trailing
