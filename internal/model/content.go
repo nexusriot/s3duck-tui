@@ -242,16 +242,86 @@ func (m *Model) OpenObject(ctx context.Context, bucket *Object, key string) (io.
 	if err != nil {
 		return nil, ObjectStat{}, err
 	}
+	rb := &resumingBody{
+		ctx: ctx, m: m, bucket: *bucket.Key, key: key,
+		etag: aws.ToString(out.ETag), size: out.ContentLength,
+		cur: out.Body,
+	}
 	body := &progressReader{
-		r:       out.Body,
+		r:       rb,
 		total:   out.ContentLength,
 		update:  func(int64, int64) {},
 		limiter: m.Limiter,
 		ctx:     ctx,
 	}
-	return throttledBody{Reader: body, Closer: out.Body},
+	return throttledBody{Reader: body, Closer: rb},
 		ObjectStat{Size: out.ContentLength, LastModified: out.LastModified}, nil
 }
+
+// openResumeMax is how many times one OpenObject body is picked up again
+// after breaking mid-stream — the SDK's own retries end once the response
+// headers are in, and its ranged downloader's default is the same three.
+const openResumeMax = 3
+
+// resumingBody is an object body that survives the connection breaking
+// part-way: the bytes already delivered are kept, and the rest is asked for
+// with a ranged GET pinned to the first response's ETag, so a replaced object
+// fails the resume (PreconditionFailed) instead of being spliced onto the old
+// one's head. Without an ETag there is nothing to pin to, and a break is
+// returned as it is. A body that ends short of its Content-Length is a break
+// too, never a complete object.
+type resumingBody struct {
+	ctx         context.Context
+	m           *Model
+	bucket, key string
+	etag        string
+	size        int64 // Content-Length of the first response; < 0 unknown
+	cur         io.ReadCloser
+	off         int64
+	resumes     int
+}
+
+func (b *resumingBody) Read(p []byte) (int, error) {
+	for {
+		n, err := b.cur.Read(p)
+		b.off += int64(n)
+		if err == io.EOF && b.size >= 0 && b.off < b.size {
+			err = io.ErrUnexpectedEOF
+		}
+		if err == nil || err == io.EOF || n > 0 {
+			// Data first; a broken body reports its error again on the
+			// next Read, and is resumed then.
+			if err != nil && err != io.EOF {
+				err = nil
+			}
+			return n, err
+		}
+		if b.ctx.Err() != nil || b.etag == "" || b.resumes >= openResumeMax {
+			return 0, err
+		}
+		b.resumes++
+		_ = b.cur.Close()
+		select {
+		case <-time.After(time.Duration(b.resumes) * 200 * time.Millisecond):
+		case <-b.ctx.Done():
+			return 0, err
+		}
+		out, gerr := b.m.Client.GetObject(b.ctx, &s3.GetObjectInput{
+			Bucket:  aws.String(b.bucket),
+			Key:     aws.String(b.key),
+			Range:   aws.String(fmt.Sprintf("bytes=%d-", b.off)),
+			IfMatch: aws.String(b.etag),
+		})
+		if gerr != nil {
+			b.cur = io.NopCloser(bytes.NewReader(nil))
+			b.resumes = openResumeMax // the error below is final
+			return 0, fmt.Errorf("%w (resuming at byte %d: %v)", err, b.off, gerr)
+		}
+		b.cur = out.Body
+	}
+}
+
+func (b *resumingBody) Close() error { return b.cur.Close() }
 
 // isInvalidRange reports whether err is S3 refusing a byte range as
 // unsatisfiable. Both the typed status and the bare code are matched: the

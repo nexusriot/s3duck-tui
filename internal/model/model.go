@@ -1853,23 +1853,34 @@ func (m *Model) MoveKeys(
 	skip map[string]bool,
 	progressCb func(done, total int, key string),
 ) (int, error) {
-	copied, err := m.copyKeysTracked(ctx, srcBucket, dstBucket, srcKey, dstKey, isFolder, skip, progressCb)
-	if err != nil {
-		return len(copied), err
+	copied, copyErr := m.copyKeysTracked(ctx, srcBucket, dstBucket, srcKey, dstKey, isFolder, skip, progressCb)
+	if len(copied) == 0 {
+		return 0, copyErr
 	}
 
 	// Delete exactly the keys that were copied. Re-listing the source prefix
 	// here would also catch objects written between the copy's snapshot and
 	// now (a backgrounded upload, an external producer) and delete them
 	// without them ever having been copied.
+	//
+	// That holds when the copy stopped part-way, too — on a failure or a
+	// cancel: what landed is moved, and only the rest stays behind, so a
+	// re-run carries on from there instead of copying the whole folder again
+	// and leaving everything that did copy in two places. The deletes use a
+	// context of their own for the same reason TransferFiles' do.
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveCleanupTimeout)
+	defer cancel()
 	ids := make([]s3t.ObjectIdentifier, 0, len(copied))
 	for _, k := range copied {
 		ids = append(ids, s3t.ObjectIdentifier{Key: aws.String(k)})
 	}
-	if err := m.deleteObjectIDs(ctx, srcBucket, ids); err != nil {
+	if err := m.deleteObjectIDs(delCtx, srcBucket, ids); err != nil {
+		if copyErr != nil {
+			return len(copied), fmt.Errorf("%w (and removing the %d copied sources failed: %v)", copyErr, len(copied), err)
+		}
 		return len(copied), fmt.Errorf("copied ok, but failed to delete source: %w", err)
 	}
-	return len(copied), nil
+	return len(copied), copyErr
 }
 
 // FileMove names one object to move within a bucket. Size is the source's
@@ -1887,6 +1898,10 @@ type FileMove struct {
 func (m *Model) MoveFilesEach(ctx context.Context, bucket *Object, moves []FileMove) map[string]error {
 	return m.TransferFiles(ctx, bucket, bucket, moves, true, nil)
 }
+
+// moveCleanupTimeout bounds removing the copied sources of a canceled
+// TransferFiles move.
+const moveCleanupTimeout = 2 * time.Minute
 
 // TransferFiles copies single objects from srcBucket to dstBucket — and, with
 // move set, removes the sources of the ones that copied — reporting per
@@ -1945,8 +1960,16 @@ func (m *Model) TransferFiles(ctx context.Context, srcBucket, dstBucket *Object,
 		}(f)
 	}
 	wg.Wait()
-	if move {
-		for k, err := range m.DeleteKeysEach(ctx, srcBucket, copied) {
+	if move && len(copied) > 0 {
+		// The sources of the files the server copied are removed even after a
+		// cancel: each of those moves is half done, and stopping here would
+		// leave every one of them in two places, unrecorded for an undo. It
+		// is a DeleteObjects per thousand keys, so the cancel still lands at
+		// once for everything not yet copied; the deadline bounds a server
+		// that has stopped answering.
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveCleanupTimeout)
+		defer cancel()
+		for k, err := range m.DeleteKeysEach(delCtx, srcBucket, copied) {
 			errs[k] = fmt.Errorf("copied ok, but failed to delete source: %w", err)
 		}
 	}

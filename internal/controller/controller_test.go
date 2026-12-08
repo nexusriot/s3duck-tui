@@ -948,3 +948,44 @@ func TestFilePropertiesTextEscapesKeys(t *testing.T) {
 		t.Errorf("the link was eaten as markup:\n%s", shown)
 	}
 }
+
+// An undo that could not put everything back keeps the rest as the undo
+// entry, so u retries exactly those; one that finished clears it.
+func TestUndoRemainderKeepsWhatFailed(t *testing.T) {
+	b := model.BucketObject("b")
+	op := &undoOp{desc: "Move of 3 item(s)", items: []transferPair{
+		{srcBucket: b, dstBucket: b, srcKey: "dst/a", dstKey: "src/a"},
+		{srcBucket: b, dstBucket: b, srcKey: "dst/b", dstKey: "src/b"},
+		{srcBucket: b, dstBucket: b, srcKey: "dst/c/", dstKey: "src/c/", isFolder: true},
+	}}
+	if rest := undoRemainder(op, map[int]bool{0: true, 1: true, 2: true}); rest != nil {
+		t.Fatalf("everything went back, yet %d item(s) remain", len(rest.items))
+	}
+	rest := undoRemainder(op, map[int]bool{0: true})
+	if rest == nil || len(rest.items) != 2 || rest.items[0].srcKey != "dst/b" || !rest.items[1].isFolder {
+		t.Fatalf("remainder %+v, want dst/b and the folder", rest)
+	}
+	if rest.desc != "the 2 unfinished item(s) of Move of 3 item(s)" {
+		t.Errorf("desc %q", rest.desc)
+	}
+
+	c := &Controller{}
+	c.setUndo(op)
+	c.settleUndo(op, rest)
+	if got := c.takeUndo(); got != rest {
+		t.Fatalf("undo entry %+v, want the remainder", got)
+	}
+	c.settleUndo(rest, nil)
+	if got := c.takeUndo(); got != nil {
+		t.Fatalf("a finished retry left %+v", got)
+	}
+
+	// A move recorded while the undo ran is newer: it is not replaced.
+	newer := &undoOp{desc: "newer"}
+	c.setUndo(op)
+	c.setUndo(newer)
+	c.settleUndo(op, rest)
+	if got := c.takeUndo(); got != newer {
+		t.Fatalf("undo entry %+v, want the newer move's", got)
+	}
+}

@@ -2199,13 +2199,33 @@ func (c *Controller) takeUndo() *undoOp {
 	return c.lastUndo
 }
 
-// consumeUndo clears the undo entry if it is still op. A move that finished
-// while the undo ran has recorded a newer entry, which must survive.
-func (c *Controller) consumeUndo(op *undoOp) {
+// undoRemainder is the part of op an undo run did not put back — the items
+// not in done — as an undo entry of its own, or nil when every item is back.
+func undoRemainder(op *undoOp, done map[int]bool) *undoOp {
+	var rest []transferPair
+	for i, it := range op.items {
+		if !done[i] {
+			rest = append(rest, it)
+		}
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	return &undoOp{
+		items: rest,
+		desc:  fmt.Sprintf("the %d unfinished item(s) of %s", len(rest), op.desc),
+		mdl:   op.mdl,
+	}
+}
+
+// settleUndo replaces the undo entry with rest (nil: clears it) if it is
+// still op. A move that finished while the undo ran has recorded a newer
+// entry, which must survive.
+func (c *Controller) settleUndo(op, rest *undoOp) {
 	c.undoMu.Lock()
 	defer c.undoMu.Unlock()
 	if c.lastUndo == op {
-		c.lastUndo = nil
+		c.lastUndo = rest
 	}
 }
 
@@ -2620,7 +2640,7 @@ func (c *Controller) Undo() {
 // it handled, the failures (as "key: error" lines) and how many went back.
 // The items of one undo never share a destination: they reverse a single run,
 // which wrote each key at most once.
-func undoFiles(ctx context.Context, mdl *model.Model, items []transferPair) (map[int]bool, []string, int) {
+func undoFiles(ctx context.Context, mdl *model.Model, items []transferPair, done map[int]bool) (map[int]bool, []string, int) {
 	type pair struct{ src, dst string }
 	groups := map[pair][]int{}
 	for i, it := range items {
@@ -2655,6 +2675,7 @@ func undoFiles(ctx context.Context, mdl *model.Model, items []transferPair) (map
 				failed = append(failed, fmt.Sprintf("%s: %v", items[i].srcKey, err))
 			} else {
 				ok++
+				done[i] = true
 			}
 			handled[i] = true
 		}
@@ -2680,9 +2701,10 @@ func (c *Controller) runUndo(op *undoOp) {
 	go func() {
 		var failed []string
 		okCount := 0
+		done := map[int]bool{} // indexes of op.items put back
 		// Files go back together (see undoFiles); folders, and a lone file,
 		// one at a time below.
-		batched, bf, bok := undoFiles(ctx, mdl, op.items)
+		batched, bf, bok := undoFiles(ctx, mdl, op.items, done)
 		failed, okCount = append(failed, bf...), okCount+bok
 	loop:
 		for i, it := range op.items {
@@ -2707,8 +2729,14 @@ func (c *Controller) runUndo(op *undoOp) {
 				continue
 			}
 			okCount++
+			done[i] = true
 		}
-		c.consumeUndo(op) // one-step undo, now consumed
+		// One-step undo, now consumed — except for what it could not put
+		// back (a failure, or a cancel before it got there): that stays on
+		// as the undo entry, so u retries exactly those instead of leaving
+		// them stranded at the destination with nothing to undo them.
+		rest := undoRemainder(op, done)
+		c.settleUndo(op, rest)
 		c.logActivity("undo %s: %d ok, %d failed", op.desc, okCount, len(failed))
 
 		c.shell.Do(func() {
@@ -2724,6 +2752,9 @@ func (c *Controller) runUndo(op *undoOp) {
 			msg := fmt.Sprintf("%s\n\nOK: %d\nFailed: %d", status, okCount, len(failed))
 			for _, f := range failed {
 				msg += "\n  - " + f
+			}
+			if rest != nil {
+				msg += "\n\nAfter Done, u retries the rest."
 			}
 			msg += "\n\nPress Done to return."
 			progress.ClearButtons()

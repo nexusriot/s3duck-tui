@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -289,5 +290,126 @@ func TestTransferFilesCopiesAcrossBucketsWithoutDeleting(t *testing.T) {
 	}
 	if done != 5 {
 		t.Errorf("done called %d times, want 5", done)
+	}
+}
+
+// A move canceled part-way still removes the source of every file whose copy
+// the server confirmed: leaving those would put each file in two places, with
+// no undo entry to say so, where the per-file loop left at most the one in
+// flight. Files never copied keep their source and report the cancel.
+func TestTransferFilesCanceledMoveDeletesWhatCopied(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var deleted []string
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+			_, _ = w.Write([]byte(`<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>`))
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			var d deleteBody
+			_ = xml.NewDecoder(r.Body).Decode(&d)
+			mu.Lock()
+			for _, o := range d.Objects {
+				deleted = append(deleted, o.Key)
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`<DeleteResult></DeleteResult>`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	m := fakeModel(t, f, false)
+	var files []FileMove
+	for i := 0; i < 40; i++ {
+		files = append(files, FileMove{Src: fmt.Sprintf("k%02d", i), Dst: fmt.Sprintf("d/k%02d", i), Size: 1})
+	}
+	finished := 0
+	errs := m.TransferFiles(ctx, BucketObject("b"), BucketObject("b"), files, true, func(_ string, err error) {
+		if err == nil {
+			if finished++; finished == 3 {
+				cancel()
+			}
+		}
+	})
+
+	gone := map[string]bool{}
+	for _, k := range deleted {
+		gone[k] = true
+	}
+	moved := 0
+	for _, f := range files {
+		err, bad := errs[f.Src]
+		switch {
+		case !bad && !gone[f.Src]:
+			t.Errorf("%s reported moved, but its source was not deleted", f.Src)
+		case bad && gone[f.Src]:
+			t.Errorf("%s failed (%v), yet its source was deleted", f.Src, err)
+		case bad && !errors.Is(err, context.Canceled):
+			t.Errorf("%s: %v, want the cancel", f.Src, err)
+		case !bad:
+			moved++
+		}
+	}
+	if moved < 3 || moved == len(files) {
+		t.Errorf("%d moved, want at least the 3 confirmed before the cancel and not all %d", moved, len(files))
+	}
+}
+
+// A folder move whose copies partly fail still moves what did copy: those
+// sources are removed, and only the failed ones stay, so running the move
+// again carries on from where it stopped. Leaving every copied source behind
+// put each of them in two places, and a re-run started from scratch — under
+// a flaky network, a large folder never finished moving.
+func TestMoveKeysFolderPartialFailureRemovesWhatCopied(t *testing.T) {
+	var mu sync.Mutex
+	var deleted []string
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>`)
+			for i := 0; i < 6; i++ {
+				fmt.Fprintf(&b, `<Contents><Key>f/k%d</Key><Size>1</Size></Contents>`, i)
+			}
+			b.WriteString(`</ListBucketResult>`)
+			_, _ = w.Write([]byte(b.String()))
+		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+			if strings.HasSuffix(r.URL.Path, "/g/k0") {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>no</Message></Error>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>`))
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			var d deleteBody
+			_ = xml.NewDecoder(r.Body).Decode(&d)
+			for _, o := range d.Objects {
+				deleted = append(deleted, o.Key)
+			}
+			_, _ = w.Write([]byte(`<DeleteResult></DeleteResult>`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	m := fakeModel(t, f, false)
+	n, err := m.MoveKeys(context.Background(), BucketObject("b"), BucketObject("b"), "f/", "g/", true, nil, nil)
+	if err == nil {
+		t.Fatal("a failed copy must still fail the move")
+	}
+	sort.Strings(deleted)
+	for _, k := range deleted {
+		if k == "f/k0" {
+			t.Fatal("f/k0's copy failed, yet its source was deleted")
+		}
+	}
+	// The first failure stops new copies starting, so how many landed depends
+	// on timing; every one that did must be gone from the source.
+	if len(deleted) != n {
+		t.Errorf("%d copied but %d sources deleted (%v)", n, len(deleted), deleted)
 	}
 }

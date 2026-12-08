@@ -10,7 +10,7 @@ import (
 	"github.com/rivo/tview"
 )
 
-const versionText = "S3Duck 🦆 TUI v.0.16.0"
+const versionText = "S3Duck 🦆 TUI v.0.18.0"
 
 // VersionText is the version line --version prints.
 func VersionText() string { return versionText }

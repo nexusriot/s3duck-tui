@@ -553,6 +553,10 @@ func (r *runner) mv(ctx context.Context) error {
 		r.note("move: %s (%d of %d)", cli.FormatS3URI(du.Bucket, key), done, total)
 	})
 	if err != nil {
+		if n > 0 {
+			// What copied has moved; run the same mv again for the rest.
+			return fmt.Errorf("%s: %d object(s) moved, the rest left in place: %w", cli.FormatS3URI(su.Bucket, srcPrefix), n, err)
+		}
 		return fmt.Errorf("%s: %w", cli.FormatS3URI(su.Bucket, srcPrefix), err)
 	}
 	if n == 0 && len(skip) == 0 {

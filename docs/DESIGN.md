@@ -376,6 +376,11 @@ a dialog's answer decides what happens to data:
   TUI sharing its history with the headless one; custom commands in each
   mode, and a broken `commands.json` reported as a warning; the theme
   switcher saving its choice; and an access log previewed as columns
+- the 0.18.0 round: marked files moved, batch-renamed and restored from the
+  trash as one batch, each with its undo, every key and body read back; and
+  an opt-in scale run (`S3DUCK_E2E_SCALE`, with `S3DUCK_E2E_STATS` for a
+  counting proxy) driving the same flows past the 1000-key `DeleteObjects`
+  limit with an XML-unsafe key among them
 
 ```
 make e2e                  # everything in Docker: MinIO + a runner with Go and tmux
@@ -527,7 +532,13 @@ and a fresh download of an object replaced half-way fails (412,
 version is gone is discarded and the download restarts once. A cancel that
 lands after the last range is written is a finished download, not a partial
 — the integration suite found that, cancelling a 20 MiB transfer on a local
-server that had already delivered every range. Partials are left out of
+server that had already delivered every range. A body streamed through
+`OpenObject` (headless `cat` and `cp`, archives, image preview, custom
+commands) resumes in-stream instead: a connection that breaks mid-body is
+picked up with a ranged GET from the byte it broke at, pinned by `If-Match`
+to the first response's ETag, up to `openResumeMax` (3) times — the SDK's own
+retries end once the headers are in, so before this one cut body failed the
+file. Partials are left out of
 `WalkDir`, `WalkLocalTree`, `LocalTargets`, the walk-based upload and the
 upload browser, so a sync never uploads one nor plans deleting it.
 
@@ -612,7 +623,7 @@ Each S3 request is a round trip and, on AWS, a line on the bill (a LIST or PUT c
 - **Bulk deletes.** Marked files in the browser (with safe delete on, their sources once the trash copies are made), undeleting a selection, `rm -r`, and a sync's deletes on S3 go out as `DeleteObjects`, a thousand keys per request (`Model.DeleteKeysEach` reports per key, so a failure still lands on its own row). A folder delete was already batched. The exception is a key XML cannot carry (a control character): a `DeleteObjects` body cannot name it — MinIO read such a batch as a different key and answered success while the object stayed — so `xmlUnsafe` sends those one at a time with `DeleteObject`.
 - **Cache what does not change.** A bucket's region is asked once per `Model` (see *S3 compatibility notes*); a bucket picked from the list on screen is not looked up again with `ListBuckets`.
 - **Don't ask what the listing told you.** Copies take the listed size (no HEAD to choose single-request or multipart) — a safe delete's trash copies included; downloads take the listed ETag to pin a resumable download (no HEAD); `sync --checksum` hashes only same-size pairs — a size difference already decides — and resolves each remote sum with one HEAD (`ChecksumMode` on), falling back to `GetObjectAttributes` only for a multipart object the HEAD cannot answer. The version browser stops paging once the listing has moved past the key.
-- **Latency-bound work runs in parallel.** Headless recursive `cp` runs `transfer_workers` objects at once, a folder copy or move 8 server-side copies at once, and checksum lookups 8 at once. Marked files — copied, moved or pasted (`ops.Copy`), batch-renamed, restored from the trash, put in it by a safe delete, or moved back by an undo — go through `Model.TransferFiles` together: 8 copies at once with their listed sizes, a move's sources removed in `DeleteObjects` batches. One by one they cost a HEAD, a copy and a delete each, in sequence. Folders still go one at a time (each is already parallel inside), and a trash restore keeps two copies of one key in order. Bulk edits of a marked set (`ops.Batch`: storage class, Glacier restore requests, metadata and tags) have no bulk form in the S3 API — each object is a HEAD and a copy in place, a tag read and write, or a restore request — so they cannot cost fewer requests; they run `ops.BatchWorkers` (8) objects at once instead of one after another.
+- **Latency-bound work runs in parallel.** Headless recursive `cp` runs `transfer_workers` objects at once, a folder copy or move 8 server-side copies at once, and checksum lookups 8 at once. Marked files — copied, moved or pasted (`ops.Copy`), batch-renamed, restored from the trash, put in it by a safe delete, or moved back by an undo — go through `Model.TransferFiles` together: 8 copies at once with their listed sizes, a move's sources removed in `DeleteObjects` batches — even after a cancel, for the files already copied, so a canceled move leaves no file in two places. One by one they cost a HEAD, a copy and a delete each, in sequence. Folders still go one at a time (each is already parallel inside), and a trash restore keeps two copies of one key in order. Bulk edits of a marked set (`ops.Batch`: storage class, Glacier restore requests, metadata and tags) have no bulk form in the S3 API — each object is a HEAD and a copy in place, a tag read and write, or a restore request — so they cannot cost fewer requests; they run `ops.BatchWorkers` (8) objects at once instead of one after another.
 
 Selection toggles (`ToggleSelectCurrent`, `SelectAllVisible`, `ClearSelection`), the live filter and the sort keys call `renderList()` directly, avoiding a redundant `List` round-trip on every Space / `/` / `s` press. `Refresh` (`r`/F5) is the one binding that deliberately goes back to the network via `updateList()`. All cursor/list reads now happen **inside** that closure, on the UI goroutine (this also removed the earlier off-goroutine read of list state).
 
@@ -696,7 +707,7 @@ Concurrency: **download overwrite resolution stays foreground** (`ops.Download`'
 ## Clipboard, undo, activity log
 
 - **Clipboard** (`clip`): `y`/`x` fill it (copy/cut) from the marked/highlighted set via pure `clipItems`; `p` pastes into the current location. `ops.Copy` takes an explicit source bucket, so paste works from the clipboard's origin bucket (cross-bucket). A fill also records the pane it was made in (whose marks a cut-paste clears) and a generation number, so a backgrounded cut-paste that finishes late consumes its own cut and not one yanked while it ran.
-- **Undo** (`lastUndo`, guarded by `undoMu`): the move path and the rename paths record the successful moves; pure `invertOps` swaps src/dst so re-applying reverses them. One-step; `u` confirms then runs the reverse `MoveKeys`. Copy/delete are not undoable. The move is `ops.Copy` with `Move` set, and it hands back only what *actually* moved through its `OnMoved` callback — so a failed item can never reach an undo entry pointing at a destination that was never written, a move where nothing succeeded records no entry at all, and a file item whose destination the user chose to keep ("Skip existing") is not recorded either. A folder item can be partly kept, so each entry carries the move's skip set, and `undoSkip` maps every kept destination key back onto its source key: the undo then leaves both alone instead of copying the kept destination over the untouched source and deleting it. The entry also records the client the move ran through (see *UI update rule*), and finishing an undo clears only its own entry (`consumeUndo`), not one a move recorded while it ran. What a folder undo still cannot tell apart is an object that was already in the destination folder before the move: the reverse move takes the whole folder, so those come back to the source too (see *Known limitations*).
+- **Undo** (`lastUndo`, guarded by `undoMu`): the move path and the rename paths record the successful moves; pure `invertOps` swaps src/dst so re-applying reverses them. One-step; `u` confirms then runs the reverse `MoveKeys`. Copy/delete are not undoable. The move is `ops.Copy` with `Move` set, and it hands back only what *actually* moved through its `OnMoved` callback — so a failed item can never reach an undo entry pointing at a destination that was never written, a move where nothing succeeded records no entry at all, and a file item whose destination the user chose to keep ("Skip existing") is not recorded either. A folder item can be partly kept, so each entry carries the move's skip set, and `undoSkip` maps every kept destination key back onto its source key: the undo then leaves both alone instead of copying the kept destination over the untouched source and deleting it. The entry also records the client the move ran through (see *UI update rule*), and finishing an undo settles only its own entry (`settleUndo`), not one a move recorded while it ran. What an undo could not put back — a failure, or a cancel before it got there — stays on as the entry (`undoRemainder`: "Undo the N unfinished item(s) of …"), so `u` retries exactly those; consuming the whole entry left them stranded at the destination with nothing to undo them. What a folder undo still cannot tell apart is an object that was already in the destination folder before the move: the reverse move takes the whole folder, so those come back to the source too (see *Known limitations*).
 - **Activity log**: a capped ring buffer (`appendCapped`, pure) of timestamped entries written by `logActivity` from transfer/copy/move/rename/abort/undo paths; shown newest-first via the palette, and simultaneously appended to a file (see *Persistent activity log and session restore*).
 
 ## Listing columns
@@ -769,6 +780,12 @@ the writes that deliberately do not are listed at the end of this section.
 - **A skipped move keeps its source.** `copyKeysTracked` reports only what it
   actually copied and `MoveKeys` deletes exactly that, so skipping a
   destination can never delete the source that was not written anywhere.
+  The same holds when a folder move stops part-way — a copy that failed
+  after its retries, or a cancel: the sources that copied are removed (on a
+  context of their own, so a cancel cannot strand them) and the move still
+  reports the failure. Leaving them put every copied object in two places,
+  and a re-run copied the whole folder again; on a flaky link a large folder
+  never finished moving. Now a re-run carries on with what is left.
 - **A failed check blocks the write.** A destination that cannot be inspected
   is not one that may be silently overwritten. This is also why `isNotFound`
   is generous: a HEAD response carries no body for the SDK to parse an error
@@ -2019,7 +2036,7 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | **`CreateBucket` uses the last bucket's region** | `RefreshClient` overwrites the model's region on every bucket entry, and `CreateBucket` sends that region as its location constraint, so a new bucket is created where the last bucket entered lives, not in the profile's region. |
 | ~~Copies fail above 5 GiB~~ | **Fixed.** Sources over `MultipartCopyThreshold` are copied part by part with `UploadPartCopy` (see *Large copies*). |
 | **Multipart copies carry no additional checksum** | `UploadPartCopy` cannot send part checksums, so a copy over 5 GiB is created without `checksum_algo` (declaring it made every such copy fail). The copy is reported as not verifiable afterwards. |
-| **Resume is for large downloads only** | Objects of 8 MiB or more keep a partial (`.name.<hash>.s3duck-part` + `.s3duck-resume`) when cancelled, failed or quit, and resume from it; smaller ones restart, their temp file removed. A partial nobody resumes stays (hidden) until the same object is downloaded to the same place again. Two instances downloading one object to one place at once would share a partial; nothing locks it. Archives (`, z`) do not resume. |
+| **Resume is for large downloads only** | (Across runs. Within one, any `OpenObject` stream resumes a broken body in place; see *Resume*.) Objects of 8 MiB or more keep a partial (`.name.<hash>.s3duck-part` + `.s3duck-resume`) when cancelled, failed or quit, and resume from it; smaller ones restart, their temp file removed. A partial nobody resumes stays (hidden) until the same object is downloaded to the same place again. Two instances downloading one object to one place at once would share a partial; nothing locks it. Archives (`, z`) do not resume. |
 | ~~Sync compares size + mtime, not content~~ | **Fixed (optional).** The sync form's *Compare content by checksum* fills `SyncEntry.Sum` from the object's stored whole-object checksum (or its plain-MD5 ETag) and a locally computed one, and `syncer.Plan` compares those when both sides agree on the algorithm. It costs one request per remote object and a full read per local one, so it is a choice rather than the default; paths where either side cannot produce a comparable sum fall back to size+mtime. |
 | **An upload sync straight after a download sync re-uploads** | A downloaded file's local mtime is its download time, which is newer than the object's `LastModified`. Reversing the direction therefore sees "source is newer" for every file and re-sends them once (sizes are equal, so nothing is corrupted, and the second reversal is a no-op). This matches `aws s3 sync` semantics; the dry-run plan shows it before anything moves — and *Compare content by checksum* avoids it entirely. |
 | ~~Sync applies one operation at a time~~ | **Fixed.** `ops.Sync` uses a worker pool (4 wide, or the profile's `transfer_workers`) with a writes-then-deletes barrier (see *Sync* above). |
@@ -2519,8 +2536,8 @@ The ones that failed outright, or acted on the wrong target:
   finished after Ctrl+P recorded an entry that the next profile's `u` replayed
   against same-named keys. `undoOp` records its model, `Undo` refuses ("Nothing
   to undo in this profile") when it differs, `runUndo` uses it, and finishing
-  an undo clears only its own entry (`consumeUndo`), not one a move recorded
-  meanwhile.
+  an undo clears only its own entry (`consumeUndo`, since folded into
+  `settleUndo`), not one a move recorded meanwhile.
 - **The `~/.aws` importer misread two common shapes.** `[prod] # comment` was
   not recognised as a header, so prod's keys merged into the section above —
   importing *that* profile then authenticated as prod — and inline `#`/`;`
