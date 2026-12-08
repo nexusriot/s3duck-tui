@@ -20,6 +20,22 @@
 # where build-deb.sh links a native-arch build statically through cgo):
 #   deb-amd64  deb-arm64  deb-armhf  deb-riscv64   ->  build/<pkg>.deb
 #
+# RPM packages (binary-only rpmbuild; spec in packaging/rpm/):
+#   rpm-x86_64  rpm-aarch64  rpm-armv7hl  rpm-riscv64  ->  build/<pkg>.rpm
+#
+# FreeBSD pkg(8) package (packaging/freebsd/mkpkg.sh, no FreeBSD host needed):
+#   freebsd-pkg  ->  build/s3duck-tui-<ver>-freebsd-amd64.pkg
+#
+# Windows installer (NSIS; packaging/windows/s3duck-tui.nsi):
+#   windows-installer  ->  build/s3duck-tui-<ver>-windows-amd64-setup.exe
+#
+# `make all` builds ALL of the above (binaries, debs, rpms, FreeBSD binary +
+# pkg, Windows exe + installer) inside the hermetic builder image
+# (packaging/Dockerfile: digest-pinned Go, snapshot-pinned apt, modules baked
+# in), run with --network none as the invoking user. Host needs only Docker.
+# `make release` is the same build without the container, for hosts (or the
+# builder itself) that already have go, dpkg-deb, rpmbuild and makensis.
+#
 # The version is hard-coded in three places — VERSION here, versionText in
 # internal/ui/widgets/view.go and version= in build-deb.sh — so a release bumps
 # all three; TestVersionMatchesPackaging fails the build if one is missed.
@@ -62,12 +78,23 @@ define build_deb
 	@echo ">> $(BUILD_DIR)/$(APP)_$(VERSION)_$(1).deb"
 endef
 
+# Reproducible timestamps in packages: the last commit's time, unless given.
+SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
+export SOURCE_DATE_EPOCH
+
+DOCKER        ?= docker
+BUILDER_IMAGE ?= s3duck-tui-builder
+
 .DEFAULT_GOAL := help
 
 .PHONY: help
 help:
 	@echo "s3duck-tui build targets (VERSION=$(VERSION)):"
-	@echo "  make all                - all binary build types into $(DIST_DIR)/"
+	@echo "  make all                - EVERYTHING (binaries, debs, rpms, freebsd pkg,"
+	@echo "                             windows installer) in the hermetic Docker builder"
+	@echo "  make release            - same as all, but on this host (needs dpkg-deb,"
+	@echo "                             rpmbuild, makensis)"
+	@echo "  make binaries           - all binary build types into $(DIST_DIR)/"
 	@echo "  make x86_64             - linux/amd64 (default toolchain)"
 	@echo "  make x86_64-static      - linux/amd64 fully static (CGO off)"
 	@echo "  make freebsd-x86_64     - freebsd/amd64 static"
@@ -77,6 +104,10 @@ help:
 	@echo "  make licheerv           - linux/riscv64 (LicheeRV Nano (W))"
 	@echo "  make darwin windows     - macOS / Windows (README-documented)"
 	@echo "  make debs               - deb-amd64 + deb-arm64 + deb-armhf + deb-riscv64"
+	@echo "  make rpms               - rpm-x86_64 + rpm-aarch64 + rpm-armv7hl + rpm-riscv64"
+	@echo "  make freebsd-pkg        - FreeBSD pkg(8) package (amd64)"
+	@echo "  make windows-installer  - NSIS setup.exe (amd64)"
+	@echo "  make builder-image      - (re)build the hermetic builder image"
 	@echo "  make test | test-race | check | staticcheck | vet | fmt | tidy | clean"
 	@echo "  make test-integration   - tagged suite against a throwaway MinIO in Docker"
 	@echo "  make e2e                - the real binary, in tmux, against MinIO, all in Docker"
@@ -177,8 +208,32 @@ run:
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR) $(APP)
 
+# Inside the builder image (S3DUCK_BUILDER=1) `all` is the release itself;
+# on a host it builds the image and runs the release in it, offline.
 .PHONY: all
-all: x86_64 x86_64-static freebsd-x86_64 uconsole pizero2w pizero2w-armhf licheerv darwin windows
+ifeq ($(S3DUCK_BUILDER),1)
+all: release
+else
+all: builder-image
+	$(DOCKER) run --rm --network none --hostname s3duck-builder \
+		-u "$$(id -u):$$(id -g)" \
+		-v "$(CURDIR):/src" -w /src \
+		-e SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) \
+		$(BUILDER_IMAGE) make release VERSION=$(VERSION)
+	@echo
+	@echo "== artifacts =="
+	@ls -1 $(DIST_DIR)/* $(BUILD_DIR)/*.deb $(BUILD_DIR)/*.rpm $(BUILD_DIR)/*.pkg $(BUILD_DIR)/*-setup.exe
+endif
+
+.PHONY: builder-image
+builder-image:
+	$(DOCKER) build -f packaging/Dockerfile -t $(BUILDER_IMAGE) .
+
+.PHONY: release
+release: binaries debs rpms freebsd-pkg windows-installer
+
+.PHONY: binaries
+binaries: x86_64 x86_64-static freebsd-x86_64 uconsole pizero2w pizero2w-armhf licheerv darwin windows
 
 .PHONY: x86_64
 x86_64:
@@ -242,3 +297,59 @@ deb-armhf:
 .PHONY: deb-riscv64
 deb-riscv64:
 	$(call build_deb,riscv64,riscv64)
+
+# rpm_build: $(1)=rpm-arch $(2)=GOARCH $(3)=GOARM(optional)
+# The binary is cross-built here; rpmbuild only packages it (see the spec).
+define rpm_build
+	@command -v rpmbuild >/dev/null 2>&1 || { echo "ERROR: rpmbuild not found (install 'rpm', or use 'make all' for the Docker build)"; exit 1; }
+	@rm -rf "$(BUILD_DIR)/rpm-$(1)"
+	@mkdir -p "$(BUILD_DIR)/rpm-$(1)"
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(2) $(if $(3),GOARM=$(3),) \
+		$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o "$(BUILD_DIR)/rpm-$(1)/$(APP)" $(PKG)
+	rpmbuild -bb --quiet --target $(1)-linux \
+		--define "_topdir $(CURDIR)/$(BUILD_DIR)/rpm-$(1)/top" \
+		--define "_rpmdir $(CURDIR)/$(BUILD_DIR)" \
+		--define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
+		--define "_buildhost s3duck-builder" \
+		--define "_s3duck_version $(VERSION)" \
+		--define "_s3duck_bin $(CURDIR)/$(BUILD_DIR)/rpm-$(1)/$(APP)" \
+		--define "use_source_date_epoch_as_buildtime 1" \
+		--define "clamp_mtime_to_source_date_epoch 1" \
+		packaging/rpm/$(APP).spec
+	@echo ">> $(BUILD_DIR)/$(APP)-$(VERSION)-1.$(1).rpm"
+endef
+
+.PHONY: rpms
+rpms: rpm-x86_64 rpm-aarch64 rpm-armv7hl rpm-riscv64
+
+.PHONY: rpm-x86_64
+rpm-x86_64:
+	$(call rpm_build,x86_64,amd64)
+
+.PHONY: rpm-aarch64
+rpm-aarch64:
+	$(call rpm_build,aarch64,arm64)
+
+.PHONY: rpm-armv7hl
+rpm-armv7hl:
+	$(call rpm_build,armv7hl,arm,7)
+
+.PHONY: rpm-riscv64
+rpm-riscv64:
+	$(call rpm_build,riscv64,riscv64)
+
+.PHONY: freebsd-pkg
+freebsd-pkg: freebsd-x86_64
+	packaging/freebsd/mkpkg.sh $(DIST_DIR)/$(APP)-$(VERSION)-freebsd-amd64 $(VERSION) \
+		$(BUILD_DIR)/$(APP)-$(VERSION)-freebsd-amd64.pkg amd64
+
+.PHONY: windows-installer
+windows-installer: windows
+	@command -v makensis >/dev/null 2>&1 || { echo "ERROR: makensis not found (install 'nsis', or use 'make all' for the Docker build)"; exit 1; }
+	@mkdir -p $(BUILD_DIR)
+	makensis -V2 -DVERSION=$(VERSION) \
+		-DEXE=$(CURDIR)/$(DIST_DIR)/$(APP)-$(VERSION)-windows-amd64.exe \
+		-DLICENSE=$(CURDIR)/LICENSE \
+		-DOUTFILE=$(CURDIR)/$(BUILD_DIR)/$(APP)-$(VERSION)-windows-amd64-setup.exe \
+		packaging/windows/$(APP).nsi
+	@echo ">> $(BUILD_DIR)/$(APP)-$(VERSION)-windows-amd64-setup.exe"

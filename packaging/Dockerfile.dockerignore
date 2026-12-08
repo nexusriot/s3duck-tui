@@ -1,0 +1,5 @@
+# The builder image needs only the module files: the tree is mounted at run
+# time. Everything else stays out of the build context.
+*
+!go.mod
+!go.sum

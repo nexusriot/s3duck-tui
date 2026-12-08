@@ -2873,6 +2873,37 @@ Also fixed: attribute stripping on edit/cross-copy (Cache-Control & friends, sto
 
 ## Building and packaging
 
+### Full release build (hermetic, Docker)
+
+```
+make all
+```
+
+builds every artifact inside a pinned builder image and needs nothing on the
+host but Docker:
+
+| Output | Where |
+|---|---|
+| binaries: linux amd64 (+static), arm64, armv7, riscv64; freebsd amd64; darwin amd64/arm64; windows amd64 `.exe` | `dist/` |
+| `.deb`: amd64, arm64, armhf, riscv64 | `build/` |
+| `.rpm`: x86_64, aarch64, armv7hl, riscv64 | `build/` |
+| FreeBSD `pkg(8)` package (amd64, any FreeBSD release) | `build/*.pkg` |
+| Windows NSIS installer (Program Files, Start menu, optional PATH, uninstaller) | `build/*-setup.exe` |
+
+What makes it hermetic: the Go image is pinned by digest, apt installs exact
+versions from a fixed `snapshot.debian.org` date, Go modules are downloaded and
+verified against `go.sum` when the image is built, and the build itself runs
+with `--network none`, `GOPROXY=off` and `GOTOOLCHAIN=local`, as the invoking
+user (outputs are not root-owned). Package timestamps come from
+`SOURCE_DATE_EPOCH` (the last commit's time), so the `.deb`, `.rpm` and `.pkg`
+files are byte-for-byte reproducible. The recipes live in `packaging/`
+(`Dockerfile`, `rpm/s3duck-tui.spec`, `freebsd/mkpkg.sh`,
+`windows/s3duck-tui.nsi`); `make release` runs the same build directly on a
+host that has `dpkg-deb`, `rpmbuild` and `makensis`, and `make binaries` builds
+only `dist/`.
+
+### Plain build
+
 ```
 go build ./cmd/s3duck-tui
 ```
