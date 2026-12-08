@@ -37,6 +37,9 @@ services:
     build:
       context: ..
       dockerfile: e2e/Dockerfile
+    # An init as PID 1 reaps the app and tmux processes each test kills;
+    # without one they linger as zombies under `go test`.
+    init: true
     depends_on:
       minio:
         condition: service_healthy

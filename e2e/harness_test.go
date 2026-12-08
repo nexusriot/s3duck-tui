@@ -364,17 +364,32 @@ func (u *tui) panePID() int {
 	return pid
 }
 
-// waitExited waits until pid no longer exists, up to limit.
+// waitExited waits until pid has exited, up to limit. A zombie counts as
+// exited: in a container without an init the orphaned app is reparented to
+// `go test` itself, which never reaps it, and kill(pid, 0) keeps succeeding.
 func waitExited(pid int, limit time.Duration) {
 	if pid <= 0 {
 		return
 	}
 	for deadline := time.Now().Add(limit); time.Now().Before(deadline); {
-		if err := syscall.Kill(pid, 0); err != nil {
+		if err := syscall.Kill(pid, 0); err != nil || isZombie(pid) {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// isZombie reports whether pid has exited but not been reaped (Linux only;
+// elsewhere it reports false and waitExited relies on kill alone).
+func isZombie(pid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// "pid (comm) S ...": the state follows the last ')', since comm may hold one.
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	return i >= 0 && i+2 < len(s) && s[i+2] == 'Z'
 }
 
 func (u *tui) tmux(args ...string) string {
