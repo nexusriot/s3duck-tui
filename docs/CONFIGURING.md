@@ -13,6 +13,8 @@ s3duck-tui [flags] [s3://bucket[/prefix/ | /key]]
       --notify MODE    auto | off | command | osc9 | osc777 (also S3DUCK_NOTIFY)
       --theme NAME     default | terminal | light | solarized-dark | gruvbox
                        (also S3DUCK_THEME; otherwise theme.json)
+      --mouse          click, double-click and wheel in the browser
+                       (also S3DUCK_MOUSE=1, or "mouse" in settings.json)
   -v, --version        print the version and exit
   -h, --help           print this help and exit
 ```
@@ -29,7 +31,7 @@ tracker stay where they always are.
 
 ```
 s3duck-tui ls      [-r] [--json] [s3://bucket[/prefix]]
-s3duck-tui cat     s3://bucket/key
+s3duck-tui cat     [--tail N|SIZE] [-f] [--interval 2s] s3://bucket/key
 s3duck-tui cp      [-r] [-n] SRC DST
 s3duck-tui mv      [-r] [-n] s3://SRC s3://DST
 s3duck-tui rm      [-r] [--permanent] s3://bucket/key
@@ -37,11 +39,14 @@ s3duck-tui presign [--expires 1h] [--put] [--qr] s3://bucket/key
 s3duck-tui stat    [--json] s3://bucket/key
 s3duck-tui du      [-H] [-d N] [--json] s3://bucket[/prefix]
 s3duck-tui find    [--name PAT] [--larger SIZE] [--smaller SIZE]
-                   [--newer WHEN] [--older WHEN] [--json] s3://bucket[/prefix]
+                   [--newer WHEN] [--older WHEN] [--where QUERY]
+                   [--json] s3://bucket[/prefix]
 s3duck-tui sync    [--delete] [--checksum] [--exclude PAT] [--two-way]
                    [--conflicts POLICY] [--dry-run] [--permanent] SRC DST
 s3duck-tui sync    --job NAME [--dry-run] [--permanent]
 s3duck-tui sync    --jobs
+s3duck-tui profiles   [--json]
+s3duck-tui completion bash|zsh|fish
 
   each also takes -p/--profile, -c/--config, -q/--quiet and -h/--help
 ```
@@ -59,7 +64,12 @@ read-only flag, which refuses `cp` to S3 (local → S3 and S3 → S3), `mv`,
   that holds nothing fails (exit 1, `nothing at …`), so a script can test for
   a key; an empty bucket or an empty folder does not.
 - `cat` writes an object to stdout (`cp s3://… -` does the same), and
-  `cp - s3://bucket/key` uploads stdin, of any length, to that key.
+  `cp - s3://bucket/key` uploads stdin, of any length, to that key. `--tail`
+  prints only the last N lines, or with a unit (`64k`, `1M`) the last N bytes,
+  and reads no more of the object than it needs. `-f` keeps running and prints
+  what is added, looking every `--interval` (2 s by default). S3 objects are
+  replaced, not appended to: a new version that does not continue the old one
+  has its end printed after a note on stderr.
 - `cp` copies local → S3 (`-r` for a directory; symlinks are not followed,
   and each one skipped is named on stderr),
   S3 → local (`-r` for a prefix) and S3 → S3 (server-side, same profile). A
@@ -67,7 +77,9 @@ read-only flag, which refuses `cp` to S3 (local → S3 and S3 → S3), `mv`,
   name. Downloads go through a temp file renamed into place when complete, and
   a key whose name would leave the target directory (`../x`) is refused.
   Destinations are replaced unless `-n` (a recursive `-n` lists the
-  destination once rather than asking about every key). A recursive copy
+  destination once rather than asking about every key). A write under `-n` is
+  also conditional on the server (`If-None-Match`) where the endpoint supports
+  it, so an object that appears in between is kept. A recursive copy
   moves `transfer_workers` objects at a time (default 4), keeps empty
   directories as folder markers (and recreates them on the way back), and
   reports a failure and carries on; the exit status says it failed.
@@ -91,7 +103,9 @@ read-only flag, which refuses `cp` to S3 (local → S3 and S3 → S3), `mv`,
   `--name` (text, `*`/`?` glob or `re:` regex, as in the TUI's filter,
   against the relative key or the base name), `--larger` / `--smaller`
   (`10M`, `1.5GiB`; k/m/g/t are binary) and `--newer` / `--older` (a date,
-  an RFC 3339 time, or an age such as `7d` or `12h`).
+  an RFC 3339 time, or an age such as `7d` or `12h`). `--where` takes the
+  browser's whole [query syntax](#filter-and-search-queries), e.g.
+  `--where 'size:>1G age:>90d *.log'`.
 - `sync` makes DST match SRC with the TUI's own engine: local → S3,
   S3 → local or S3 → S3 (server-side), or `--two-way` between a directory
   and a prefix (either order), which shares its history with the TUI's
@@ -106,7 +120,13 @@ read-only flag, which refuses `cp` to S3 (local → S3 and S3 → S3), `mv`,
   the TUI's sync form with its own settings; `--jobs` lists them (name,
   direction, what they sync; tab-separated). A two-way run that left
   conflicts alone still exits 0; they are listed with `!` in the plan.
-- `--json` on `ls` and `find` writes one JSON object per line (key, size,
+- `profiles` lists the configured profiles, tab-separated: name, endpoint and
+  flags. Keys are never printed.
+- `completion` prints a completion script for commands, flags, profile names
+  and `s3://` locations. The packages install it; otherwise load it with
+  `source <(s3duck-tui completion bash)` (or `zsh`), or
+  `s3duck-tui completion fish | source`.
+- `--json` on `ls`, `find` and `profiles` writes one JSON object per line (key, size,
   modification time, ETag, storage class); on `stat` and `du`, one document.
 
 Results go to stdout and progress lines to stderr (`-q` silences them). An
@@ -159,7 +179,7 @@ Profiles live in `~/.config/s3duck-tui/config.json` as a JSON array of:
 }
 ```
 
-`region` is optional for non-AWS endpoints, and is what requests are signed with until a bucket is entered. Entering a bucket, on any endpoint, asks `GetBucketLocation` for that bucket's region (once per bucket while the profile is open; the answer is cached) and rebuilds the client for it when the region changed (for an `amazonaws.com` URL, on the SDK's regional endpoint rather than `base_url`); the client keeps that region afterwards, bucket creation included. If the lookup fails, the client keeps the region it had and an error toast says so — on a backend without `GetBucketLocation`, at every bucket entry. `download_dir` is optional: without it `Ctrl+D` asks with a directory picker each time (an open local pane takes precedence either way), while verify (`V`, which looks for the local copy there), version downloads, Export list and the sync form's default use `~/Downloads`, and a new local pane opens there if it exists. A leading `~` is expanded to the user's home directory. `max_bytes_per_sec` (0 = unlimited) caps combined upload/download throughput. `bookmarks` are managed in-app (Ctrl+B), and `sync_jobs` from the sync form (see *Saved sync jobs*); all three are omitted from the file when unset. `session_token` is only needed for static temporary credentials and is easiest to obtain via **Ctrl+I → import from `~/.aws`** on the profiles screen; it is omitted when empty. Note that `secret_key` and `session_token` are stored in plaintext (the file is `0600`; the mode is re-applied at every start, so a hand-made file is tightened too). A `null` entry in the list is ignored.
+`region` is optional for non-AWS endpoints, and is what requests are signed with until a bucket is entered. Entering a bucket, on any endpoint, asks `GetBucketLocation` for that bucket's region (once per bucket while the profile is open; the answer is cached) and sends what concerns that bucket to its region (for an `amazonaws.com` URL, on the SDK's regional endpoint rather than `base_url`). The profile's own region stays as it is, and is where new buckets are created unless the form names another. If the lookup fails, requests keep using the profile's region and an error toast says so — on a backend without `GetBucketLocation`, at every bucket entry. `download_dir` is optional: without it `Ctrl+D` asks with a directory picker each time (an open local pane takes precedence either way), while verify (`V`, which looks for the local copy there), version downloads, Export list and the sync form's default use `~/Downloads`, and a new local pane opens there if it exists. A leading `~` is expanded to the user's home directory. `max_bytes_per_sec` (0 = unlimited) caps combined upload/download throughput. `bookmarks` are managed in-app (Ctrl+B), and `sync_jobs` from the sync form (see *Saved sync jobs*); all three are omitted from the file when unset. `session_token` is only needed for static temporary credentials and is easiest to obtain via **Ctrl+I → import from `~/.aws`** on the profiles screen; it is omitted when empty. Note that `secret_key` and `session_token` are stored in plaintext (the file is `0600`; the mode is re-applied at every start, so a hand-made file is tightened too). A `null` entry in the list is ignored.
 
 ### Per-profile options (`o` on the profiles screen)
 
@@ -170,6 +190,14 @@ not on it: they are recorded automatically.
 ```json
 {
   "aws_profile":       "sso-dev",
+  "secret_store":      "keyring",
+  "secret_cmd":        "",
+  "proxy":             "http://proxy.corp:3128",
+  "ca_bundle":         "~/certs/corp-ca.pem",
+  "addressing":        "path",
+  "request_payer":     false,
+  "dualstack":         false,
+  "accelerate":        false,
   "anonymous":         false,
   "public_buckets":    ["noaa-ghcn-pds", "sentinel-cogs"],
   "read_only":         true,
@@ -201,7 +229,8 @@ not on it: they are recorded automatically.
   move, rename, paste, undo, metadata, storage class, version restore/delete,
   purge, undelete, bulk edits, upload links, bucket versioning and tags, sync to
   remote, trash operations). Browsing, searching and downloading still
-  work, and the header shows `[READ-ONLY]` in red.
+  work, and the header shows `[READ-ONLY]` in red. The S3 client itself
+  refuses writes as well, so nothing the app does can change the bucket.
 - **`trash`** turns delete — the browser's and the duplicate finder's — into a
   server-side move under `trash_prefix` (default `.s3duck-trash/`), inside a
   timestamped folder that preserves the original key. `R` restores, asking
@@ -240,6 +269,51 @@ not on it: they are recorded automatically.
   previous location is kept). The save re-reads `config.json` and rewrites
   only these two fields of that one profile, so it neither clobbers what
   another running instance saved nor writes over a config that failed to load.
+
+### Connection and secret key (`o`, then *Connection…*)
+
+- **`proxy`** — a proxy URL (`http://`, `https://` or `socks5://`), or `none`
+  to connect directly. Left empty, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`
+  are honoured, as other tools do. **Before this option existed they were
+  ignored**: with them set, requests now take the proxy; `none` restores the
+  old route.
+- **`ca_bundle`** — a PEM file trusted in addition to the system's CAs, for an
+  endpoint behind a private one. `ignore_ssl` still wins over it.
+- **`addressing`** — `path` (`host/bucket/key`) or `virtual`
+  (`bucket.host/key`). Left out (*auto* on the form): path-style on a custom
+  endpoint, virtual-hosted on AWS. Some providers accept only `virtual`.
+- **`request_payer`** — send `x-amz-request-payer: requester` with every
+  request, accepting the charges a requester-pays bucket passes on.
+- **`dualstack`**, **`accelerate`** — AWS's IPv6 endpoints and transfer
+  acceleration. Refused on any other endpoint. Only object uploads and
+  downloads are accelerated, and the bucket must have acceleration enabled.
+
+`Ctrl+V` names the proxy a check went through, and a CA bundle that cannot be
+read is reported by its path.
+
+The secret key can live outside `config.json`. *Secret key kept in* moves it:
+
+- **OS keyring** (`"secret_store": "keyring"`) — filed under service
+  `s3duck-tui`, account = the profile's name, and removed from the config file.
+  Linux and the BSDs need `secret-tool` (libsecret) and an unlocked keyring;
+  macOS and Windows use what they ship. Copying, renaming and deleting the
+  profile keep the entry in step. Two config files (`--config`) with a profile
+  of the same name share one entry.
+- **command** (`secret_cmd`) — a command that prints the secret key on its first
+  line: `pass show s3/prod`, `op read "op://Work/s3/secret"`. It may instead
+  print JSON with `access_key`, `secret_key`, `session_token` and `expires` (or
+  the fields an AWS `credential_process` prints); then it is run again shortly
+  before `expires`, so temporary credentials keep working on any store. It
+  runs without a shell (quotes group words; nothing is expanded), must finish
+  within 30 seconds, and cannot prompt in the terminal. Like `commands.json`,
+  it is a program you chose to run: treat a config file from somebody else
+  accordingly.
+- **config file** — `secret_key`, in plain text, as before.
+
+The key is stored in, or fetched from, its new place before the config file is
+changed, so a keyring that refuses or a command that fails leaves the profile
+as it was. A session token stays in the config file, unless a command supplies
+one.
 
 ### Keymap (`~/.config/s3duck-tui/keys.json`)
 
@@ -362,6 +436,26 @@ keys for the same command, so each can be rebound or unbound on its own.
 | `theme` | leader `T` | Theme: preview and switch, `s` saves the choice |
 | `commands` | leader `!` | Your commands (`commands.json`) |
 | `sync-jobs` | leader `j` | Saved sync jobs |
+| `object-acl` | leader `A` | Object access: show the ACL, make private or public |
+| `object-lock` | leader `l` | Object Lock: retention and legal hold |
+
+### Settings (`~/.config/s3duck-tui/settings.json`)
+
+The app's own preferences, all optional:
+
+```json
+{"mouse": true, "follow_seconds": 5}
+```
+
+- `mouse` (off by default) turns the mouse on: a click moves the cursor, a
+  double click opens, the wheel scrolls, a click on a column header sorts by
+  it, and a click in the other pane switches to it. The terminal then selects
+  text only with Shift held. `--mouse` and `S3DUCK_MOUSE=1` do the same for
+  one run.
+- `follow_seconds` (2 by default, at least 0.5) is how often the preview looks
+  for new text while it follows an object with `F`.
+
+A broken file is reported at startup, and the defaults apply.
 
 ### Themes (`~/.config/s3duck-tui/theme.json`)
 
@@ -491,7 +585,7 @@ on a short one; `Esc`, `Enter`, `Tab`, `q` or `Ctrl+H` closes it.
 | ↑ / ↓ | Navigate |
 | Enter | Open folder / bucket |
 | Backspace | Go up (`..`) |
-| / | Filter the current listing live — text, `*.glob` or `re:regex` (Enter keeps it, Esc clears) |
+| / | Filter the current listing live — text, `*.glob`, `re:regex` and conditions such as `size:>1G` (Enter keeps it, Esc clears); see [Filter and search queries](#filter-and-search-queries) |
 | Esc | Stop a running listing (what has arrived stays browsable) |
 | s / S | Sort: cycle name → size → date / reverse the direction |
 | r / F5 | Refresh the current listing |
@@ -518,20 +612,20 @@ on a short one; `Esc`, `Enter`, `Tab`, `q` or `Ctrl+H` closes it.
 | Space | Toggle selection on item |
 | Ctrl+S | Select all visible |
 | Ctrl+X | Unselect all |
-| + / - | Mark / unmark the visible items matching a pattern (text, `*.glob`, `re:regex`) |
+| + / - | Mark / unmark the visible items matching a query (text, `*.glob`, `re:regex`, `size:>1G` …) |
 | * | Invert the marks on the visible items |
 | Ctrl+R | Rename highlighted object, or batch/pattern rename when >1 marked |
 | Ctrl+Y | Copy selected / marked objects to a destination bucket + prefix (cross-bucket) |
 | Ctrl+T | Move selected / marked objects to a destination bucket + prefix (cross-bucket) |
 | Ctrl+L | Object properties (name, size, modified, ETag, link) |
-| v | Version history — restore / download / permanently delete a version; with several marked, purge their versions |
+| v | Version history — restore / download / lock (`l`) / permanently delete a version; with several marked, purge their versions |
 | m | Edit object metadata and tags (with several marked, or a folder: a bulk edit of all of them) |
 | c | Change storage class, or request a Glacier restore (bulk, like `m`) |
 | Ctrl+W | Copy presigned (time-limited) share link to clipboard (an anonymous profile copies the plain URL); the result offers it as a QR code |
 | g | Go to a path or `s3://bucket/key` (starts with the current location) |
 | Del / Delete | Delete marked objects, or the highlighted one (recursive for prefixes; into the trash on safe-delete profiles) |
 | l | Point the other pane at a local directory (`Ctrl+Y` uploads from it) |
-| P | Preview the highlighted object (ranged GET; gzip/zstd decoded, JSON indented, CSV/TSV as columns, tar listed, hexdump for binaries; `r` toggles raw). Images are drawn; `f` shows one at full resolution where the terminal has a graphics protocol |
+| P | Preview the highlighted object (ranged GET; gzip/zstd decoded, JSON indented, CSV/TSV as columns, tar listed, hexdump for binaries); see [Preview keys](#preview-keys). Images are drawn; `f` shows one at full resolution where the terminal has a graphics protocol |
 | G | Usage browser — drill down by size, with a storage-class breakdown; `x` exports a level |
 | V | Verify the local copy against the object's checksum |
 | R | Restore the marked items from the trash (safe-delete profiles) |
@@ -545,10 +639,12 @@ on a short one; `Esc`, `Enter`, `Tab`, `q` or `Ctrl+H` closes it.
 | Key | Action |
 | --- | --- |
 | , a | Activity log |
-| , b | Bucket dashboard (versioning, encryption, object lock, public access block, tags, lifecycle, replication, CORS, website, notifications, logging, policy; `t` edits tags, `v` enables / suspends versioning) |
+| , b | Bucket dashboard (versioning, encryption, object lock, public access block, tags, lifecycle, replication, CORS, website, notifications, logging, policy; `t` edits tags, `v` enables / suspends versioning, `e` edits and `d` deletes the [lifecycle or CORS rules](#lifecycle-and-cors-rules)) |
 | , c | Copy the `s3://` URI of the marked items, the highlighted one, or the current folder |
 | , d | Diff the highlighted object against its local copy (`n` / `N` jump between changes) |
-| , m | Abort incomplete multipart uploads |
+| , m | Incomplete multipart uploads: abort them, and see which are paused uploads of yours |
+| , A | Object access: who can read the object; make it private or public (bulk with several marked) |
+| , l | Object Lock: retention and legal hold of the object (bulk with several marked) |
 | , p | Presigned upload link (PUT) for a key here |
 | , X | Purge versions of the marked / highlighted items: every version, or old versions only (permanent) |
 | , D | Deleted objects under this folder: Space marks, `u` undeletes, `v` opens the history |
@@ -573,3 +669,87 @@ widget's own ↑/↓, Enter, PgUp/PgDn and Home/End. `Ctrl+Q` is caught before t
 keymap on both screens, so it always quits: rebinding `quit` adds a key rather
 than moving it, unbinding it removes nothing, and binding `Ctrl+Q` to another
 action has no effect.
+
+### Preview keys
+
+The preview (`P`) reads an object a page at a time, so a file of any size can
+be walked from either end.
+
+- `PgDn` / `PgUp`, the arrows and `j` / `k` scroll; at the end of what is
+  loaded, the next or previous page is read.
+- `g` or `Home` goes to the start of the object, `G` or `End` to its end.
+- `/` searches the page on screen; `n` / `N` are the next and previous hit.
+- `F` follows: text added to the object is shown as it arrives, until `Esc`.
+- `r` switches between raw and formatted, `e` edits in `$EDITOR`, `Esc` closes.
+
+### Filter and search queries
+
+The filter (`/`), mark by pattern (`+` / `-`), recursive search (`Ctrl+F`) and
+`find --where` read the same query: a name pattern, any number of conditions,
+or both. Everything given has to match.
+
+The name pattern is text (a substring), a glob with `*` and `?`, or a regular
+expression after `re:`. Case does not matter.
+
+| Condition | Examples | Matches |
+| --- | --- | --- |
+| `size:` | `size:>1G`, `size:<=10k`, `size:1M..5M`, `size:0` | Size; k, M, G and T are powers of 1024 |
+| `age:` | `age:>90d`, `age:<12h`, `age:1w..4w` | Time since it was modified (m, h, d, w, y) |
+| `mod:` | `mod:2026-10`, `mod:>=2026-01-15`, `mod:2026-01..2026-03` | Modification date; a month or year is the whole of it |
+| `class:` | `class:GLACIER`, `class:!STANDARD` | Storage class |
+| `type:` | `type:file`, `type:dir` | Files or folders |
+
+`size:>100M age:>90d *.log` is every `.log` over 100 MiB that has not changed
+in 90 days. Terms are separated by spaces, so a condition has none inside it.
+A listing knows no size, date or class for a folder, so those conditions hide
+folders. A condition that cannot be read matches nothing, and the pane title
+says so. To search for a name that looks like a condition, use a regular
+expression: `re:^size:`. A sync's exclude patterns are names only.
+
+### Object access
+
+`, A` shows an object's ACL, and what the bucket adds to it: whether its policy
+is public, and what the public access block and object ownership allow. It
+offers *Make private*, *Make public-read* (both ask first, and replace every
+other grant) and, for a public object, *Copy URL*. With several objects marked
+it changes all of them. The details panel shows the ACL of the object the
+cursor rests on.
+
+*Find public objects* in the command palette reads the ACL of every object under
+the current folder, one request each, and lists the public ones; `p` there
+makes them all private. An empty result says nothing about a public bucket
+policy, so the result always states that too.
+
+### Object Lock
+
+In a bucket created with Object Lock, `, l` (or `l` in the version history)
+sets what keeps a version from being deleted:
+
+- **GOVERNANCE** retention until a date. A caller with the right permission can
+  shorten or lift it by ticking *Bypass governance*, which is never remembered.
+- **COMPLIANCE** retention until a date. Nobody can shorten or lift it, the
+  root account included, so it takes typing the date to confirm.
+- A **legal hold**, which has no date and stays until it is released.
+
+Retention lasts through the end of the date given, in UTC. The version history
+marks protected versions, and a purge says beforehand if some will be refused
+(it looks at up to 200 of them).
+
+### Lifecycle and CORS rules
+
+`e` in the bucket dashboard (`, b`) opens the lifecycle or CORS rules in
+`$EDITOR`, as the JSON the AWS CLI uses. A bucket without rules offers a few
+to start from. Before anything is sent the rules are checked, then shown as a
+diff with what they mean in words: which objects get deleted, and when. `y`
+saves them. A save is refused if the rules changed in the meantime, and the
+text of one that failed is kept in a file the message names. `d` deletes them.
+
+### Interrupted uploads
+
+An upload of 64 MiB or more that is cancelled, fails, or is cut off by quitting
+keeps the parts it sent. Uploading the same file to the same key again sends
+only the rest, as long as the file has not changed. The server bills for the parts
+until then: `, m` lists such uploads as paused and can abort them, and one
+older than a week is aborted when its profile is next opened. A record of each
+is kept in `$XDG_STATE_HOME/s3duck-tui/uploads/` (default
+`~/.local/state/s3duck-tui/uploads/`).

@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -153,7 +154,7 @@ func (m *Model) HeadObject(ctx context.Context, bucket *Object, key string) (Obj
 		return ObjectMeta{}, fmt.Errorf("key is empty")
 	}
 
-	out, err := m.Client.HeadObject(ctx, &s3.HeadObjectInput{
+	out, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 	})
@@ -161,6 +162,16 @@ func (m *Model) HeadObject(ctx context.Context, bucket *Object, key string) (Obj
 		return ObjectMeta{}, err
 	}
 	return metaFromHead(out), nil
+}
+
+// parseExpires reads an Expires header. The object may carry any text there;
+// one that is not a date is treated as unset, as HTTP caches do.
+func parseExpires(s *string) *time.Time {
+	t, err := http.ParseTime(aws.ToString(s))
+	if err != nil {
+		return nil
+	}
+	return &t
 }
 
 // metaFromHead lifts a HeadObject response into an ObjectMeta.
@@ -171,13 +182,13 @@ func metaFromHead(out *s3.HeadObjectOutput) ObjectMeta {
 		ContentDisposition:      aws.ToString(out.ContentDisposition),
 		ContentEncoding:         aws.ToString(out.ContentEncoding),
 		ContentLanguage:         aws.ToString(out.ContentLanguage),
-		Expires:                 out.Expires,
+		Expires:                 parseExpires(out.ExpiresString),
 		WebsiteRedirectLocation: aws.ToString(out.WebsiteRedirectLocation),
 		StorageClass:            string(out.StorageClass),
 		SSE:                     string(out.ServerSideEncryption),
 		SSEKMSKeyID:             aws.ToString(out.SSEKMSKeyId),
 		UserMetadata:            map[string]string{},
-		Size:                    out.ContentLength,
+		Size:                    aws.ToInt64(out.ContentLength),
 		ETag:                    strings.Trim(aws.ToString(out.ETag), `"`),
 		LastModified:            out.LastModified,
 		Restore:                 aws.ToString(out.Restore),
@@ -286,11 +297,11 @@ func (m *Model) RestoreObject(ctx context.Context, bucket *Object, key string, d
 		tier = string(s3t.TierStandard)
 	}
 
-	_, err := m.Client.RestoreObject(ctx, &s3.RestoreObjectInput{
+	_, err := m.api(ctx, *bucket.Key).RestoreObject(ctx, &s3.RestoreObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 		RestoreRequest: &s3t.RestoreRequest{
-			Days:                 days,
+			Days:                 aws.Int32(days),
 			GlacierJobParameters: &s3t.GlacierJobParameters{Tier: s3t.Tier(tier)},
 		},
 	})
@@ -307,7 +318,7 @@ func (m *Model) ObjectTags(ctx context.Context, bucket *Object, key string) (map
 	if bucket == nil || bucket.Key == nil {
 		return nil, fmt.Errorf("bucket is nil")
 	}
-	out, err := m.Client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
+	out, err := m.api(ctx, *bucket.Key).GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 	})
@@ -328,7 +339,7 @@ func (m *Model) PutObjectTags(ctx context.Context, bucket *Object, key string, t
 		return fmt.Errorf("bucket is nil")
 	}
 	if len(tags) == 0 {
-		_, err := m.Client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
+		_, err := m.api(ctx, *bucket.Key).DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
 			Bucket: aws.String(*bucket.Key),
 			Key:    aws.String(key),
 		})
@@ -339,7 +350,7 @@ func (m *Model) PutObjectTags(ctx context.Context, bucket *Object, key string, t
 	for k, v := range tags {
 		set = append(set, s3t.Tag{Key: aws.String(k), Value: aws.String(v)})
 	}
-	_, err := m.Client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+	_, err := m.api(ctx, *bucket.Key).PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
 		Bucket:  aws.String(*bucket.Key),
 		Key:     aws.String(key),
 		Tagging: &s3t.Tagging{TagSet: set},

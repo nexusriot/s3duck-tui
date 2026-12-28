@@ -142,6 +142,9 @@ func (r *runner) cat(ctx context.Context) error {
 	if u.Key == "" || strings.HasSuffix(u.Key, "/") {
 		return usagef("%s is a folder; cat reads one object", u)
 	}
+	if r.o.tail != nil || r.o.follow {
+		return r.tail(ctx, r.enter(u.Bucket), u)
+	}
 	return r.stream(ctx, r.enter(u.Bucket), u.Key, r.env.Stdout)
 }
 
@@ -382,7 +385,16 @@ func (r *runner) uploadOne(ctx context.Context, bucket *model.Object, local, key
 			return nil
 		}
 	}
-	if err := r.mdl.UploadFile(ctx, local, key, bucket, nil); err != nil {
+	send := r.mdl.UploadFile
+	if r.o.noClobber {
+		send = r.mdl.CreateFile
+	}
+	err := send(ctx, local, key, bucket, nil)
+	if errors.Is(err, model.ErrExists) {
+		r.note("skip: %s exists", uri) // written since the check
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	r.note("upload: %s → %s", local, uri)
@@ -414,7 +426,16 @@ func (r *runner) uploadStdin(ctx context.Context, u cli.S3URI) error {
 			return nil
 		}
 	}
-	if err := r.mdl.UploadReader(ctx, r.env.Stdin, u.Key, bucket); err != nil {
+	send := r.mdl.UploadReader
+	if r.o.noClobber {
+		send = r.mdl.CreateReader
+	}
+	err := send(ctx, r.env.Stdin, u.Key, bucket)
+	if errors.Is(err, model.ErrExists) {
+		r.note("skip: %s exists", uri) // written since the check
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("%s: %w", uri, err)
 	}
 	r.note("upload: stdin → %s", uri)
@@ -611,7 +632,7 @@ func (r *runner) copyRemote(ctx context.Context, su, du cli.S3URI) error {
 	err := r.mdl.ListObjectsStream(ctx, srcPrefix, srcB, func(page []s3t.Object, _ int) bool {
 		for _, o := range page {
 			if k := aws(o.Key); k != "" {
-				items = append(items, item{k, o.Size})
+				items = append(items, item{k, sizeOf(o)})
 			}
 		}
 		return true

@@ -20,6 +20,7 @@ import (
 
 	"github.com/nexusriot/s3duck-tui/internal/cli"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/profile"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 	"github.com/nexusriot/s3duck-tui/internal/usercmd"
 )
@@ -175,9 +176,17 @@ func commandEnv(cmd usercmd.Command, v usercmd.Values, mdl *model.Model) []strin
 	case cf.AWSProfile != "":
 		env = append(env, "AWS_PROFILE="+cf.AWSProfile)
 	default:
-		env = append(env, "AWS_ACCESS_KEY_ID="+cf.AccessKey, "AWS_SECRET_ACCESS_KEY="+cf.SecretKey)
-		if cf.SessionToken != "" {
-			env = append(env, "AWS_SESSION_TOKEN="+cf.SessionToken)
+		// Asked of the client, not read from the profile: the secret key may
+		// come from a command or the keyring. Already cached by now.
+		ctx, cancel := context.WithTimeout(context.Background(), profile.SecretTimeout)
+		keys, err := mdl.CurrentCredentials(ctx)
+		cancel()
+		if err != nil {
+			break // the command's own "no credentials" says it
+		}
+		env = append(env, "AWS_ACCESS_KEY_ID="+keys.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+keys.SecretAccessKey)
+		if keys.SessionToken != "" {
+			env = append(env, "AWS_SESSION_TOKEN="+keys.SessionToken)
 		}
 	}
 	if cf.Url != "" && !mdl.IsAWSEndpoint() {

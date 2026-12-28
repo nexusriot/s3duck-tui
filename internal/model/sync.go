@@ -134,7 +134,7 @@ func (m *Model) ListRemoteEntries(ctx context.Context, prefix string, bucket *Ob
 		if rel == "" {
 			continue
 		}
-		e := SyncEntry{Rel: rel, Size: o.Size, ETag: strings.Trim(aws.ToString(o.ETag), `"`)}
+		e := SyncEntry{Rel: rel, Size: aws.ToInt64(o.Size), ETag: strings.Trim(aws.ToString(o.ETag), `"`)}
 		if o.LastModified != nil {
 			e.Mod = *o.LastModified
 		}
@@ -177,6 +177,32 @@ func NormalizeTypedPrefix(s string) string {
 // land on, so it needs this narrower entry point. progressCb reports bytes
 // written for this file only.
 func (m *Model) UploadFile(ctx context.Context, localPath, key string, bucket *Object, progressCb func(written, total int64)) error {
+	return uploadErr(localPath, m.putFile(ctx, localPath, key, bucket, progressCb, nil))
+}
+
+// uploadErr says which file an upload failed for, in the server's own words.
+func uploadErr(name string, err error) error {
+	if err == nil || errors.Is(err, ErrExists) {
+		return err
+	}
+	kept := errors.Is(err, ErrUploadKept)
+	if errors.Is(err, context.Canceled) {
+		if kept {
+			return fmt.Errorf("upload canceled for %s: %w", name, ErrUploadKept)
+		}
+		return fmt.Errorf("upload canceled for %s", name)
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		if kept {
+			return fmt.Errorf("upload failed for %s: %s - %s; %w", name, apiErr.ErrorCode(), apiErr.ErrorMessage(), ErrUploadKept)
+		}
+		return fmt.Errorf("upload failed for %s: %s - %s", name, apiErr.ErrorCode(), apiErr.ErrorMessage())
+	}
+	return fmt.Errorf("upload failed for %s: %w", name, err)
+}
+
+func (m *Model) putFile(ctx context.Context, localPath, key string, bucket *Object, progressCb func(written, total int64), ifNoneMatch *string) error {
 	if bucket == nil || bucket.Key == nil {
 		return fmt.Errorf("bucket is nil")
 	}
@@ -191,7 +217,27 @@ func (m *Model) UploadFile(ctx context.Context, localPath, key string, bucket *O
 	}
 	defer fp.Close()
 
-	uploader := newUploader(m.Client, stat.Size())
+	if stat.Size() >= ResumeUploadMinSize && m.Cf != nil && m.Cf.UploadState != "" {
+		abs, err := filepath.Abs(localPath)
+		if err != nil {
+			return err
+		}
+		opts := m.writeOpts()
+		// The type is worked out as for any upload of a file.
+		var typed s3.PutObjectInput
+		opts.applyPut(&typed, localPath)
+		started, err := m.uploadResumable(ctx, fp, uploadState{
+			Endpoint: m.Cf.Url, Profile: m.Cf.Name, Bucket: *bucket.Key, Key: key,
+			LocalPath: abs, Size: stat.Size(), ModTime: stat.ModTime(),
+			PartSize: uploadPartSize(stat.Size()), Write: opts,
+		}, typed.ContentType, progressCb, ifNoneMatch)
+		if started {
+			return err
+		}
+	}
+
+	client := m.transfer(ctx, *bucket.Key)
+	uploader := newUploader(client, stat.Size())
 
 	reader := &progressReader{
 		r:     fp,
@@ -209,20 +255,11 @@ func (m *Model) UploadFile(ctx context.Context, localPath, key string, bucket *O
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 		Body:   reader,
+
+		IfNoneMatch: ifNoneMatch,
 	}
 	m.writeOpts().applyPut(in, localPath)
-	err = uploadObject(ctx, m.Client, uploader, in)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return fmt.Errorf("upload canceled for %s", localPath)
-		}
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) {
-			return fmt.Errorf("upload failed for %s: %s - %s", localPath, apiErr.ErrorCode(), apiErr.ErrorMessage())
-		}
-		return fmt.Errorf("upload failed for %s: %w", localPath, err)
-	}
-	return nil
+	return uploadObject(ctx, client, uploader, in, stat.Size())
 }
 
 // streamPartSize is the part size for a body of unknown length: 16 MiB parts
@@ -235,18 +272,25 @@ const streamPartSize = 16 << 20
 // file. It honours the throttle and the profile's write options like
 // UploadFile.
 func (m *Model) UploadReader(ctx context.Context, body io.Reader, key string, bucket *Object) error {
+	return m.putReader(ctx, body, key, bucket, nil)
+}
+
+func (m *Model) putReader(ctx context.Context, body io.Reader, key string, bucket *Object, ifNoneMatch *string) error {
 	if bucket == nil || bucket.Key == nil {
 		return fmt.Errorf("bucket is nil")
 	}
-	uploader := newUploader(m.Client, -1)
+	client := m.transfer(ctx, *bucket.Key)
+	uploader := newUploader(client, -1)
 	uploader.PartSize = streamPartSize
 	in := &s3.PutObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 		Body:   &progressReader{r: body, total: -1, update: func(int64, int64) {}, limiter: m.Limiter, ctx: ctx},
+
+		IfNoneMatch: ifNoneMatch,
 	}
 	m.writeOpts().applyPutForKey(in, key)
-	if err := uploadObject(ctx, m.Client, uploader, in); err != nil {
+	if err := uploadObject(ctx, client, uploader, in, -1); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return fmt.Errorf("upload canceled for %s", key)
 		}
@@ -286,9 +330,9 @@ func (m *Model) DeleteKeysEach(ctx context.Context, bucket *Object, keys []strin
 	for i := 0; i < len(ids); i += maxDelete {
 		end := min(i+maxDelete, len(ids))
 		batch := ids[i:end]
-		out, err := m.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		out, err := m.api(ctx, *bucket.Key).DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(*bucket.Key),
-			Delete: &s3t.Delete{Objects: batch, Quiet: true},
+			Delete: &s3t.Delete{Objects: batch, Quiet: aws.Bool(true)},
 		})
 		if err != nil {
 			for _, id := range batch {
@@ -313,7 +357,7 @@ func (m *Model) DeleteKey(ctx context.Context, key string, bucket *Object) error
 	if key == "" || strings.HasSuffix(key, "/") {
 		return fmt.Errorf("refusing to delete prefix-like key %q", key)
 	}
-	_, err := m.Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	_, err := m.api(ctx, *bucket.Key).DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 	})

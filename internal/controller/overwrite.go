@@ -94,9 +94,7 @@ func (c *Controller) confirmOverwrites(
 // when it would leave something to do — skipping every candidate is just
 // Cancel with extra steps.
 //
-// decide is called exactly once, on every exit including Esc: a caller may be
-// a goroutine blocked on the answer, and a path that returns without deciding
-// would hang it forever.
+// decide is called exactly once, on every exit including Esc.
 func (c *Controller) askOverwriteRemote(title string, conflicts []string, candidates int, decide func(skip map[string]bool, ok bool)) {
 	// lay is assigned at the bottom; both handlers below run only after that.
 	var lay *shell.Layer
@@ -134,26 +132,6 @@ func (c *Controller) askOverwriteRemote(title string, conflicts []string, candid
 
 	lay = c.pushRaw(modal)
 	c.view.App.SetFocus(modal)
-}
-
-// askOverwriteBlocking is the same question asked from a flow that is already
-// running in a goroutine: it blocks on the answer instead of continuing
-// through a callback. ok is false when the user cancelled.
-func (c *Controller) askOverwriteBlocking(title string, conflicts []string, candidates int) (map[string]bool, bool) {
-	type answer struct {
-		skip map[string]bool
-		ok   bool
-	}
-	ch := make(chan answer, 1)
-
-	c.shell.Do(func() {
-		c.askOverwriteRemote(title, conflicts, candidates, func(skip map[string]bool, ok bool) {
-			ch <- answer{skip: skip, ok: ok}
-		})
-	})
-
-	a := <-ch
-	return a.skip, a.ok
 }
 
 // plannedCopyKeys is the plan function for a copy/move/rename: the exact

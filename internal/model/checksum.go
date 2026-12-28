@@ -5,11 +5,10 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"hash"
 	"hash/crc32"
+	"hash/crc64"
 	"io"
 	"os"
 	"strings"
@@ -30,6 +29,8 @@ type ChecksumInfo struct {
 	// Composite marks a checksum-of-checksums (a multipart object's), which
 	// cannot be compared against a whole-file hash.
 	Composite bool
+	// kind is the server's own word for it, when it gives one.
+	kind s3t.ChecksumType
 	// ETag is the object's ETag with quotes stripped.
 	ETag string
 	// SinglePartETag reports that the ETag is a plain MD5 of the body — true
@@ -60,7 +61,7 @@ func (m *Model) ObjectChecksum(ctx context.Context, bucket *Object, key string) 
 	if bucket == nil || bucket.Key == nil {
 		return ChecksumInfo{}, fmt.Errorf("bucket is nil")
 	}
-	out, err := m.Client.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{
+	out, err := m.api(ctx, *bucket.Key).GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 		ObjectAttributes: []s3t.ObjectAttributes{
@@ -81,15 +82,16 @@ func (m *Model) ObjectChecksum(ctx context.Context, bucket *Object, key string) 
 		return ci, nil
 	}
 
-	ci := checksumFromETag(aws.ToString(out.ETag), out.ObjectSize)
+	ci := checksumFromETag(aws.ToString(out.ETag), aws.ToInt64(out.ObjectSize))
 	if out.Checksum != nil {
 		ci.Algorithm, ci.Value = pickChecksum(out.Checksum)
+		ci.kind = out.Checksum.ChecksumType
 		// GetObjectAttributes reports a multipart object's checksum-of-parts
 		// WITHOUT the "-N" suffix HeadObject shows, so the value alone cannot
 		// tell. The ETag can: a multipart upload's carries the part count.
 		// (Looking for "-" in a base64 value never matched, and every
 		// multipart download with a checksum was reported as a MISMATCH.)
-		ci.Composite = strings.Contains(ci.Value, "-") || isMultipartETag(ci.ETag)
+		ci.setComposite()
 	}
 	if ci.SinglePartETag && (ci.Algorithm == "" || ci.Composite) {
 		// The ETag is the only thing left to compare, and it is an MD5 only
@@ -101,6 +103,19 @@ func (m *Model) ObjectChecksum(ctx context.Context, bucket *Object, key string) 
 		}
 	}
 	return ci, nil
+}
+
+// setComposite decides whether the checksum is one of the parts' checksums: by
+// the server's word if it gave one, else by the look of the value and the ETag.
+func (ci *ChecksumInfo) setComposite() {
+	switch ci.kind {
+	case s3t.ChecksumTypeFullObject:
+		ci.Composite = false
+	case s3t.ChecksumTypeComposite:
+		ci.Composite = true
+	default:
+		ci.Composite = strings.Contains(ci.Value, "-") || isMultipartETag(ci.ETag)
+	}
 }
 
 // isMultipartETag reports a multipart upload's ETag ("<hash>-<parts>").
@@ -141,9 +156,14 @@ func pickChecksum(c *s3t.Checksum) (algo, value string) {
 		return "SHA256", aws.ToString(c.ChecksumSHA256)
 	case aws.ToString(c.ChecksumSHA1) != "":
 		return "SHA1", aws.ToString(c.ChecksumSHA1)
+	case aws.ToString(c.ChecksumCRC64NVME) != "":
+		return "CRC64NVME", aws.ToString(c.ChecksumCRC64NVME)
 	}
 	return "", ""
 }
+
+// crc64NVME is the NVMe polynomial, bit-reversed as hash/crc64 wants it.
+const crc64NVME = 0x9a6c9329ac4bc9b5
 
 // newHash builds the hasher for an S3 checksum algorithm name. CRC32C uses
 // the Castagnoli polynomial, which is the whole difference from CRC32 and the
@@ -160,6 +180,8 @@ func newHash(algo string) (hash.Hash, error) {
 		return sha1.New(), nil
 	case "MD5":
 		return md5.New(), nil
+	case "CRC64NVME": // what AWS's own tools store by default
+		return crc64.New(crc64.MakeTable(crc64NVME)), nil
 	}
 	return nil, fmt.Errorf("unsupported checksum algorithm %q", algo)
 }
@@ -180,11 +202,7 @@ func LocalChecksum(path, algo string) (string, error) {
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}
-	sum := h.Sum(nil)
-	if strings.EqualFold(algo, "MD5") {
-		return hex.EncodeToString(sum), nil
-	}
-	return base64.StdEncoding.EncodeToString(sum), nil
+	return encodeSum(algo, h.Sum(nil)), nil
 }
 
 // VerifyResult is the outcome of comparing a local file with an object.
@@ -193,9 +211,12 @@ type VerifyResult struct {
 	Verified bool
 	// Algorithm names what was compared ("CRC32C", "MD5 (ETag)", …).
 	Algorithm string
+	// Method says what was compared, so that a pass states what it is worth:
+	// "whole-object crc32c", "multipart etag, 12 × 8.0 MiB parts", "size only".
+	Method string
 	// Reason explains a result that is neither a match nor a mismatch — a
-	// multipart object with no whole-object checksum, or a backend that
-	// reports neither.
+	// multipart object cut up in an unknown way, or a backend that reports
+	// neither.
 	Reason string
 	// Mismatch is set when both sides produced a value and they differ. This
 	// is the case worth shouting about: the transfer completed and the bytes
@@ -207,11 +228,15 @@ type VerifyResult struct {
 
 // String renders the result for a report line.
 func (v VerifyResult) String() string {
+	how := v.Method
+	if how == "" {
+		how = v.Algorithm
+	}
 	switch {
 	case v.Mismatch:
-		return fmt.Sprintf("MISMATCH (%s): object %s, local %s", v.Algorithm, v.Want, v.Got)
+		return fmt.Sprintf("MISMATCH (%s): object %s, local %s", how, v.Want, v.Got)
 	case v.Verified:
-		return fmt.Sprintf("verified (%s)", v.Algorithm)
+		return fmt.Sprintf("verified (%s)", how)
 	default:
 		return "not verified: " + v.Reason
 	}
@@ -221,9 +246,9 @@ func (v VerifyResult) String() string {
 // data, preferring a whole-object additional checksum and falling back to the
 // ETag for single-part objects.
 //
-// A multipart object with no additional checksum is reported honestly as
-// unverifiable rather than being compared against a hash that could never
-// match: that false alarm is worse than no answer.
+// A multipart object is compared part by part (verifyComposite). When its part
+// boundaries cannot be established it is reported honestly as unverifiable:
+// a false alarm is worse than no answer.
 //
 // The object is read with one HEAD (headChecksum), which answers for the common
 // cases — single-part objects and whole-object checksums — and only goes on to
@@ -262,6 +287,7 @@ func (m *Model) VerifyLocalFile(ctx context.Context, bucket *Object, key, localP
 			Verified:  got == ci.Value,
 			Mismatch:  got != ci.Value,
 			Algorithm: ci.Algorithm,
+			Method:    "whole-object " + strings.ToLower(ci.Algorithm),
 			Want:      ci.Value,
 			Got:       got,
 		}, nil
@@ -277,17 +303,12 @@ func (m *Model) VerifyLocalFile(ctx context.Context, bucket *Object, key, localP
 			Want:      ci.ETag,
 			Got:       got,
 		}, nil
-	case ci.Composite:
-		return VerifyResult{Reason: fmt.Sprintf(
-			"the object's %s checksum is a checksum-of-parts, which no whole-file hash can match; size matched",
-			ci.Algorithm)}, nil
+	case ci.Composite, isMultipartETag(ci.ETag) && !ci.KMSETag:
+		return m.verifyComposite(ctx, *bucket.Key, key, localPath, ci)
 	case ci.KMSETag:
-		return VerifyResult{Reason: "the object is SSE-KMS encrypted, so its ETag is not an MD5 of the content and it carries no additional checksum; size matched"}, nil
+		return VerifyResult{Method: "size only", Reason: "the object is SSE-KMS encrypted, so its ETag is not an MD5 of the content and it carries no additional checksum; size matched"}, nil
 	default:
-		// No advice to set a checksum algorithm here: with this SDK a
-		// multipart upload stores a checksum-of-parts, which is no more
-		// comparable than the ETag. Only objects written in one part are.
-		return VerifyResult{Reason: "the object is multipart and carries no whole-object checksum; size matched"}, nil
+		return VerifyResult{Method: "size only", Reason: "the server gives neither a checksum nor an ETag; size matched"}, nil
 	}
 }
 
@@ -350,7 +371,7 @@ const remoteChecksumWorkers = 8
 // whole-object checksum; GetObjectAttributes is asked only when that leaves
 // nothing to compare.
 func (m *Model) headChecksum(ctx context.Context, bucket *Object, key string) (ChecksumInfo, error) {
-	h, err := m.Client.HeadObject(ctx, &s3.HeadObjectInput{
+	h, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket:       aws.String(*bucket.Key),
 		Key:          aws.String(key),
 		ChecksumMode: s3t.ChecksumModeEnabled,
@@ -358,15 +379,17 @@ func (m *Model) headChecksum(ctx context.Context, bucket *Object, key string) (C
 	if err != nil {
 		return ChecksumInfo{}, err
 	}
-	ci := checksumFromETag(aws.ToString(h.ETag), h.ContentLength)
+	ci := checksumFromETag(aws.ToString(h.ETag), aws.ToInt64(h.ContentLength))
 	ci.Algorithm, ci.Value = pickChecksum(&s3t.Checksum{
 		ChecksumCRC32C: h.ChecksumCRC32C,
 		ChecksumCRC32:  h.ChecksumCRC32,
 		ChecksumSHA256: h.ChecksumSHA256,
 		ChecksumSHA1:   h.ChecksumSHA1,
+
+		ChecksumCRC64NVME: h.ChecksumCRC64NVME,
 	})
-	if ci.Algorithm != "" {
-		ci.Composite = strings.Contains(ci.Value, "-") || isMultipartETag(ci.ETag)
+	if ci.kind = h.ChecksumType; ci.Algorithm != "" {
+		ci.setComposite()
 	}
 	ci.ruleOutKMS(string(h.ServerSideEncryption))
 	if (ci.Algorithm != "" && !ci.Composite) || ci.SinglePartETag || ci.KMSETag {

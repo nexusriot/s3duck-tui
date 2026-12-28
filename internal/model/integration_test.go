@@ -74,7 +74,7 @@ func freshBucket(t *testing.T, m *model.Model, name string) *model.Object {
 	t.Helper()
 	ctx := context.Background()
 
-	_ = m.CreateBucket(&name, false)
+	_ = m.CreateBucket(&name, "", false)
 	bucket := &model.Object{Key: &name, Ot: model.Bucket}
 	// Best effort, every version included: against a shared, persistent
 	// server the suite used to leave one bucket per test behind. What a

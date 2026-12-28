@@ -110,12 +110,12 @@ func TestImageBoxDraws(t *testing.T) {
 	box.SetRect(0, 0, 20, 10)
 	box.Draw(sim)
 	// 4×4 pixels → 4 cells wide, 2 tall, centred in 20×10.
-	r, _, st, _ := sim.GetContent(8, 4)
+	r, st, _ := sim.Get(8, 4)
 	fg, bg, _ := st.Decompose()
-	if r != '▀' || fg != tcell.NewRGBColor(255, 0, 0) || bg != tcell.NewRGBColor(255, 0, 0) {
+	if r != "▀" || fg != tcell.NewRGBColor(255, 0, 0) || bg != tcell.NewRGBColor(255, 0, 0) {
 		t.Errorf("centre cell %q %v/%v", r, fg, bg)
 	}
-	if r, _, _, _ := sim.GetContent(0, 0); r == '▀' {
+	if r, _, _ := sim.Get(0, 0); r == "▀" {
 		t.Error("drew outside the centred area")
 	}
 }

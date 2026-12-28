@@ -4,12 +4,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 func usageObj(key string, size int64, class string) s3t.Object {
 	k := key
-	return s3t.Object{Key: &k, Size: size, StorageClass: s3t.ObjectStorageClass(class)}
+	return s3t.Object{Key: &k, Size: aws.Int64(size), StorageClass: s3t.ObjectStorageClass(class)}
 }
 
 // S3 happily holds both "foo" and "foo/bar". Whichever order they are listed

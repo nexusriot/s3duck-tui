@@ -75,7 +75,10 @@ func TestCommandValuesForObjectsAndFolders(t *testing.T) {
 
 func TestCommandEnvCredentialsOnlyWhenAsked(t *testing.T) {
 	region := "eu-west-1"
-	mdl := &model.Model{Cf: &model.Config{Url: "http://minio:9000", AccessKey: "AK", SecretKey: "SK", Region: &region}}
+	mdl, err := model.NewModel(model.Config{Url: "http://minio:9000", AccessKey: "AK", SecretKey: "SK", Region: &region})
+	if err != nil {
+		t.Fatal(err)
+	}
 	v := usercmd.Values{Targets: []usercmd.Target{{"uri": "s3://b/k"}}}
 
 	env := strings.Join(commandEnv(usercmd.Command{}, v, mdl), "\n")

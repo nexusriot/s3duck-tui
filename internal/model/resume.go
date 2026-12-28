@@ -185,4 +185,4 @@ func isPreconditionFailed(err error) bool {
 // ErrObjectChanged is a download whose object was replaced while it ran (or
 // since a partial was kept): its bytes would mix two versions, so they are
 // discarded.
-var ErrObjectChanged = errors.New("the object changed during the download")
+var ErrObjectChanged = errors.New("the object was replaced while it was being read")

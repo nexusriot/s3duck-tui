@@ -716,12 +716,12 @@ func TestTruncatedWithoutToken(t *testing.T) {
 		prevNext string
 		want     bool
 	}{
-		{"last page", &s3.ListObjectsV2Output{IsTruncated: false}, "", false},
-		{"truncated with a token", &s3.ListObjectsV2Output{IsTruncated: true, NextContinuationToken: tok("t1")}, "", false},
-		{"next token moves on", &s3.ListObjectsV2Output{IsTruncated: true, NextContinuationToken: tok("t2")}, "t1", false},
-		{"truncated, no token", &s3.ListObjectsV2Output{IsTruncated: true}, "", true},
-		{"truncated, empty token", &s3.ListObjectsV2Output{IsTruncated: true, NextContinuationToken: tok("")}, "", true},
-		{"truncated, same token again", &s3.ListObjectsV2Output{IsTruncated: true, NextContinuationToken: tok("t1")}, "t1", true},
+		{"last page", &s3.ListObjectsV2Output{IsTruncated: aws.Bool(false)}, "", false},
+		{"truncated with a token", &s3.ListObjectsV2Output{IsTruncated: aws.Bool(true), NextContinuationToken: tok("t1")}, "", false},
+		{"next token moves on", &s3.ListObjectsV2Output{IsTruncated: aws.Bool(true), NextContinuationToken: tok("t2")}, "t1", false},
+		{"truncated, no token", &s3.ListObjectsV2Output{IsTruncated: aws.Bool(true)}, "", true},
+		{"truncated, empty token", &s3.ListObjectsV2Output{IsTruncated: aws.Bool(true), NextContinuationToken: tok("")}, "", true},
+		{"truncated, same token again", &s3.ListObjectsV2Output{IsTruncated: aws.Bool(true), NextContinuationToken: tok("t1")}, "t1", true},
 	}
 	for _, tc := range cases {
 		if got := truncatedWithoutToken(tc.out, tc.prevNext); got != tc.want {

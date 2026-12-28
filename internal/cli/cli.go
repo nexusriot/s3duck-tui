@@ -103,6 +103,8 @@ type Options struct {
 	// S3DUCK_THEME and then theme.json decide. Checked against the built-ins
 	// by the controller, which owns them.
 	Theme string
+	// Mouse turns mouse support on, as S3DUCK_MOUSE and settings.json can.
+	Mouse bool
 	// Version and Help print and exit without starting the TUI.
 	Version bool
 	Help    bool
@@ -180,6 +182,11 @@ func Parse(args []string) (Options, error) {
 			if err == nil && strings.TrimSpace(o.Theme) == "" {
 				err = usageErr("%s needs a theme name", a)
 			}
+		case "mouse":
+			if hasValue {
+				return o, usageErr("%s takes no value", a)
+			}
+			o.Mouse = true
 		case "v", "version":
 			if hasValue {
 				return o, usageErr("%s takes no value", a)
@@ -219,7 +226,7 @@ func Parse(args []string) (Options, error) {
 // them. They live here rather than in internal/headless because cli must not
 // import anything that talks to S3, and both packages need the list: headless
 // to dispatch, cli to say where a misplaced one goes.
-var Subcommands = []string{"ls", "cat", "cp", "mv", "rm", "presign", "stat", "du", "find", "sync"}
+var Subcommands = []string{"ls", "cat", "cp", "mv", "rm", "presign", "stat", "du", "find", "sync", "profiles", "completion"}
 
 // isSubcommand reports whether word is one of the headless commands, for the
 // error that says where it goes.
@@ -247,6 +254,9 @@ Flags:
       --theme NAME     colour theme: default | terminal | light |
                        solarized-dark | gruvbox (also S3DUCK_THEME;
                        otherwise ~/.config/s3duck-tui/theme.json)
+      --mouse          click, double-click and wheel in the browser (also
+                       S3DUCK_MOUSE=1, or "mouse" in settings.json); the
+                       terminal then selects text with Shift held
   -v, --version        print the version and exit
   -h, --help           print this help and exit
 

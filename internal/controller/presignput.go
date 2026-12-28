@@ -149,7 +149,10 @@ func (c *Controller) makeUploadLink(mdl *model.Model, bucket *model.Object, key 
 	uri := cli.FormatS3URI(*bucket.Key, key)
 	// The link itself is a credential: the log says one was made, not what it is.
 	c.logActivity("presigned upload link for %s (%s)", uri, choice.label)
-	temporary := mdl.Cf != nil && (mdl.Cf.AWSProfile != "" || mdl.Cf.SessionToken != "")
+	keysCtx, keysCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	keys, _ := mdl.CurrentCredentials(keysCtx)
+	keysCancel()
+	temporary := keys.CanExpire || keys.SessionToken != "" || mdl.Cf != nil && mdl.Cf.AWSProfile != ""
 	text := uploadLinkText(uri, link, choice.label, replaces, temporary, copyErr)
 	c.shell.Do(func() {
 		var lay *shell.Layer

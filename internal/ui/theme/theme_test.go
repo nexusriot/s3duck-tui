@@ -120,14 +120,14 @@ func TestScreenRemapsCells(t *testing.T) {
 	th, _, _ := Resolve("light", "")
 	s := Wrap(sim, th)
 	s.SetContent(0, 0, 'x', nil, tcell.StyleDefault.Foreground(tcell.ColorWhite).Background(tcell.ColorBlack))
-	_, _, st, _ := sim.GetContent(0, 0)
+	_, st, _ := sim.Get(0, 0)
 	fg, bg, _ := st.Decompose()
 	if fg != tcell.GetColor("#1f2328") || bg != tcell.GetColor("#fafafa") {
 		t.Errorf("cell drawn %v on %v", fg, bg)
 	}
 	// RGB colours are not names and pass through: the QR code relies on it.
 	s.SetContent(1, 0, 'q', nil, tcell.StyleDefault.Foreground(tcell.GetColor("#000000")))
-	_, _, st, _ = sim.GetContent(1, 0)
+	_, st, _ = sim.Get(1, 0)
 	if fg, _, _ := st.Decompose(); fg != tcell.GetColor("#000000") {
 		t.Errorf("RGB colour remapped to %v", fg)
 	}
@@ -145,14 +145,14 @@ func TestSwitchableScreen(t *testing.T) {
 	s := NewScreen(sim, Theme{})
 	blue := tcell.StyleDefault.Background(tcell.ColorBlue)
 	s.SetContent(0, 0, 'x', nil, blue)
-	if _, _, st, _ := sim.GetContent(0, 0); st != blue {
+	if _, st, _ := sim.Get(0, 0); st != blue {
 		t.Fatalf("identity theme changed the style: %v", st)
 	}
 	g, _, _ := Resolve("gruvbox", "")
 	s.SetTheme(g)
 	s.SetContent(0, 0, 'x', nil, blue)
 	_, bg, _ := func() (tcell.Color, tcell.Color, tcell.AttrMask) {
-		_, _, st, _ := sim.GetContent(0, 0)
+		_, st, _ := sim.Get(0, 0)
 		return st.Decompose()
 	}()
 	if bg != g.Color(tcell.ColorBlue) || bg == tcell.ColorBlue {

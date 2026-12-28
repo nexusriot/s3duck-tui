@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -65,7 +66,7 @@ func addUsageObjects(root *usageNode, objs []s3t.Object, prefix string) {
 		if rel == "" {
 			continue
 		}
-		size := o.Size
+		size := aws.ToInt64(o.Size)
 		if size < 0 {
 			size = 0
 		}
@@ -320,7 +321,7 @@ func (c *Controller) presentUsage(bucket *model.Object, root *usageNode, stack [
 		case tcell.KeyEsc:
 			lay.Close()
 			return nil
-		case tcell.KeyBackspace2, tcell.KeyBackspace, tcell.KeyLeft:
+		case tcell.KeyBackspace, tcell.KeyLeft:
 			up()
 			return nil
 		case tcell.KeyRight:

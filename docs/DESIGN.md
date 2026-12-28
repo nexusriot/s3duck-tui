@@ -24,12 +24,15 @@ internal/controller      ← app state, keybindings, screen wiring (the remainin
    ├── internal/qrterm    ← QR codes as half-block text
    ├── internal/imgterm   ← image decode/scale, half blocks, Kitty / iTerm2 / Sixel
    ├── internal/syncer    ← sync engine: scan, plan, apply, two-way base, saved jobs. No tview.
-   ├── internal/match     ← the text / glob / regex query (filter, search, excludes, find --name)
+   ├── internal/match     ← the text / glob / regex query and its conditions (filter, search, marks, excludes, find)
+   ├── internal/pager     ← pages of a remote text and following its end. No tview, no network.
+   ├── internal/buildinfo ← the version, commit and build time the linker sets
    ├── internal/usercmd   ← commands.json: parsing, placeholders, quoting, environment
    ├── internal/utils     ← small helpers (path split, rand string, clipboard)
    └── internal/ui/
         ├── shell        ← overlay stack + the non-blocking UI update queue
         ├── theme        ← palettes, theme.json, the colour-remapping screen
+        ├── term         ← the terminal screen: Ctrl+H told apart from Backspace, no drawing while suspended
         ├── widgets      ← pure tview widget construction, no business logic
         ├── flows        ← the one Runner that drives any ops.Operation
         └── screens      ← self-contained overlay screens (transfers)
@@ -43,13 +46,14 @@ internal/controller      ← app state, keybindings, screen wiring (the remainin
 | `headless` | `profile`, `model`, `config`, `cli`, `match`, `ops`, `qrterm`, `syncer` | the real SDK against an in-memory S3 fake |
 | `qrterm`, `imgterm` | nothing networked | plain unit tests |
 | `syncer` | `model`, `ops`, `match`, `config` | pure planner tests + the headless suite's fake S3 |
+| `pager` | a function that reads a range | plain unit tests |
 | `match`, `usercmd` | nothing | plain unit tests (`match` through the controller's matcher tests and `find`'s) |
 | `ui/theme` | tcell | unit tests on a tcell simulation screen |
 | `ui/*` | tview | by hand, plus unit tests for the pure render helpers |
 
 DESIGN.md used to argue that `internal/controller` had to be large "because the modal flows are deeply coupled to tview's callback/page model; splitting them would mean passing around opaque page/modal handles". The premise was right and the conclusion was not — see [REFACTOR.md](REFACTOR.md). Handles had to be passed because an operation asked the user questions by *calling into* tview; once an operation emits an `ops.Question` and blocks on the answer instead, it needs no handle at all, and one runner renders every question for every operation.
 
-What is left in `internal/controller` is wiring, and it is still split by feature: `controller.go` (browser screen, navigation, listing, copy/move/rename/delete, search) plus `profiles.go` (the profiles screen), `sync.go`, `objectmeta.go`, `versions.go`, `keymap.go`, `listing.go`, `opresult.go`, `localpane.go`, `usage.go`, `preview.go`, `imagepreview.go`, `edit.go`, `newobject.go`, `qrcode.go`, `themes.go`, `commands.go` (custom commands), `twoway.go` and `syncjobs.go` (two-way sync and saved jobs, over `internal/syncer`), `previewlogs.go` (log preview), `match.go`, `guard.go`, `trash.go`, `verify.go`, `notify.go`, `audit.go`, `options.go`, `crossprofile.go`, `otherprofile.go`, `duplicates.go`, `overwrite.go`, `columns.go`, `archive.go`, `bucketconfig.go`, `bulk.go`, `deleted.go`, `purge.go`, `desktopnotify.go`, `difflocal.go`, `export.go`, `listingexport.go`, `location.go`, `marks.go`, `presignput.go`, `previewfmt.go` and `restores.go`, among others. `internal/model` mirrors the shape: `model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go`, `checksum.go`, `local.go`, `bucketconfig.go`, `explain.go`, `purge.go` and `resume.go`.
+What is left in `internal/controller` is wiring, and it is still split by feature: `controller.go` (browser screen, navigation, listing, copy/move/rename/delete, search) plus `profiles.go` (the profiles screen), `sync.go`, `objectmeta.go`, `versions.go`, `keymap.go`, `listing.go`, `failures.go`, `localpane.go`, `usage.go`, `preview.go`, `imagepreview.go`, `edit.go`, `newobject.go`, `qrcode.go`, `themes.go`, `commands.go` (custom commands), `twoway.go` and `syncjobs.go` (two-way sync and saved jobs, over `internal/syncer`), `previewlogs.go` (log preview), `match.go`, `guard.go`, `trash.go`, `verify.go`, `notify.go`, `audit.go`, `options.go`, `crossprofile.go`, `otherprofile.go`, `duplicates.go`, `overwrite.go`, `columns.go`, `archive.go`, `bucketconfig.go`, `bulk.go`, `deleted.go`, `purge.go`, `desktopnotify.go`, `difflocal.go`, `export.go`, `listingexport.go`, `location.go`, `marks.go`, `presignput.go`, `previewfmt.go` and `restores.go`, among others. `internal/model` mirrors the shape: `model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go`, `checksum.go`, `local.go`, `bucketconfig.go`, `explain.go`, `purge.go` and `resume.go`.
 
 The tree is `gofmt`-, `go vet`- and `staticcheck`-clean; keep it that way. Controller actions that report exclusively through modals (`Delete`, `Upload`) return nothing rather than an always-nil `error`, so a caller can't be misled into writing a dead error branch.
 
@@ -141,13 +145,13 @@ update queue that never blocks. See [REFACTOR.md](REFACTOR.md).
 | `internal/model` | S3 layer (`model.go` plus `sync.go`, `object.go`, `versions.go`, `copy.go`, `content.go`, `conflicts.go`, `write.go` for per-profile write options and MIME derivation, `checksum.go` for integrity, `local.go` for the local pane's listings and upload expansion, `bucketconfig.go` for the dashboard's reads and their error classification, `explain.go` for AccessDenied explanations, `purge.go` for version listing/deletes and deleted-object discovery, `resume.go` for download partials). Wraps `s3.Client`, `s3manager.Downloader/Uploader`, custom endpoint resolver, a static-credentials provider (or, with `aws_profile`, the SDK's own resolution through `WithSharedConfigProfile`), and TLS skip-verify. Exposes high-level operations: `List` / `ListStream`, `ListBuckets`, `ListObjects` / `ListObjectsStream`, `DownloadTarget`, `SafeLocalPath`, `Upload` / `PrepareUpload` / `UploadTargets`, `CopyObject` / `CopyObjectSized`, `CopyKeys` / `MoveKeys`, `Conflicts` / `PlannedCopyKeys`, `CrossCopy`, `GetObjectContent` / `PutBytes` / `CurrentETag`, `OpenObject`, `HeadObject`, `PutObjectMeta`, `ObjectTags` / `PutObjectTags`, `SetStorageClass`, `RestoreObject`, `ListVersions`, `RestoreVersion`, `DeleteVersion`, `DownloadVersion`, `GetVersionContent`, `GetObjectHead`, `ObjectChecksum` / `VerifyLocalFile` / `LocalChecksum` / `RemoteChecksums`, `MimeForName` / `MimeForFile`, `WalkDir` / `LocalTargets`, `ResolveDownloadObjects`, `Delete`, `DeleteKey`, `DeleteBucket`, `UploadFile`, `WalkLocal` / `WalkLocalTree`, `ListRemoteEntries`, `EmptyBucket`, `CreateBucket`, `CreateFolder`, `MakeBucketPublic`, `BucketConfig` / `PutBucketTags`, `ListMultipartUploads` / `AbortMultipartUpload`, `PresignGetURL`, `GetBucketLocation`, `RefreshClient`, `NormalizePrefix` / `NormalizeTypedPrefix`. The calls that reach S3 take a `context.Context`, except `CreateBucket`, `DeleteBucket`, `CreateFolder`, `MakeBucketPublic`, `GetBucketLocation`, `RefreshClient`, `PresignGetURL`, `PresignPutURL` and the multipart-upload listing/abort. Taking one is not the same as being cancellable: some short controller flows still pass `context.Background()` (a single rename, metadata and storage-class rewrites, version actions, the editor's save, the overwrite pre-scans). Implements `progressReader` / `progressWriterAt` for live byte-count progress. |
 | `internal/utils` | Small helpers: path-split rune predicate (`SplitFunc`), random string (`RandStr`), clipboard write (`CopyToClipboard`). |
 | `internal/config` | JSON profile storage in `~/.config/s3duck-tui/config.json` — load, write, append, copy, delete, and `SaveLocation`, which patches only one profile's `last_bucket` / `last_prefix` on disk and never writes a config that failed to load; auto-creates the directory (`0700`) and file (`0600`) on first run. An explicit save over an unreadable file first moves it aside to `config.json.bak` (then `.bak.1`, `.bak.2`, …, never overwriting an earlier backup). `awsshared.go` parses `~/.aws/credentials` / `~/.aws/config` for the profile import. |
-| `e2e` | The end-to-end suite (build tag `e2e`): builds the real binary, drives it in a tmux session per test against MinIO, and asserts on what the server and the disk hold. `docker-compose.yml`, `Dockerfile` and `run.sh` make it hermetic (`make e2e`). |
+| `e2e` | The end-to-end suite (build tag `e2e`): builds the real binary, drives it in a tmux session per test against MinIO, and asserts on what the server and the disk hold. `docker-compose.yml` and `run.sh` make it hermetic (`make e2e`), in the same image the builds use. |
 
 #### Data flow
 
 1. **Startup** — `main` builds a `Controller`, which builds a `View` and loads `Params` from `internal/config`. The profile list is rendered first.
 2. **Open profile** — selecting a profile goes through `profile.ModelConfig` (the single place a stored profile becomes a connection: credentials, throughput cap, write options) and `model.NewModel`, which builds the AWS config — custom endpoint resolver, then either static credentials or the SDK's own resolution for the profile's `aws_profile`, plus a per-phase-timeout HTTP client with optional `InsecureSkipVerify`. If the profile remembers a location, it is reopened there.
-3. **Browse** — selecting a bucket triggers `RefreshClient` (resolves bucket region via `GetBucketLocation`, cached per bucket; rebuilds the client only when the region changes; on failure the old client stays). A bucket picked from the list on screen is not looked up again with `ListBuckets`. Subsequent navigation uses `ListStream(ctx, prefix, bucket, onPage)` with `Delimiter="/"`, rendering folders + files as pages arrive; `Esc` cancels and whatever arrived stays browsable. A pane pointed at a local directory reads it with `WalkDir` instead.
+3. **Browse** — selecting a bucket triggers `RefreshClient` (resolves bucket region via `GetBucketLocation`, cached per bucket; the calls about it then go through the client for that region, and on failure through the profile's). A bucket picked from the list on screen is not looked up again with `ListBuckets`. Subsequent navigation uses `ListStream(ctx, prefix, bucket, onPage)` with `Delimiter="/"`, rendering folders + files as pages arrive; `Esc` cancels and whatever arrived stays browsable. A pane pointed at a local directory reads it with `WalkDir` instead.
 4. **Transfer** — long-running operations (download / upload / copy / sync, and the delete / scan flows) run in goroutines with a `context.Context` that the cancel button on the progress or wait modal can cancel. Progress is reported through `shell.Do`, which never blocks whichever goroutine calls it; failures accumulate in an `ops.Result` (download, upload, copy/move, sync) or, for delete, batch rename and trash restore, an `opResult`, so the final report can export them and, where a retry makes sense, re-run exactly what failed.
 5. **Selection scope** — multi-select state is keyed by `bucket:path`, so selections survive navigation in and out of folders.
 6. **Sync** — `Ctrl+E` scans both sides (local tree and/or remote prefixes), drops anything matching the run's exclude patterns, optionally resolves per-file checksums, diffs them with the pure `syncer.Plan`, shows the resulting plan, and only then applies it through the same transfer-job machinery as downloads and uploads. `=` runs the same diff read-only across the two panes, by name and size only.
@@ -226,11 +230,11 @@ set the harness's cleanup closes overlays and presses `Ctrl+Q` before killing
 the tmux server; without it, the counters of every scenario that did not end in
 `quit()` were silently lost.
 
-`make e2e` runs it hermetically (`e2e/run.sh`): MinIO on a tmpfs and a runner image (Go pinned by digest, tmux, the module cache) on a private compose network with no published ports, the tree mounted read-only; containers, network and volumes are removed afterwards pass or fail, and the runner image is kept as a build cache. Run from the host against an endpoint you already have, it needs Go and tmux; without `S3DUCK_TEST_ENDPOINT` it skips.
+`make e2e` runs it hermetically (`e2e/run.sh`): MinIO on a tmpfs and the builder image (`packaging/Dockerfile`: Go, tmux and the modules, all pinned) on a private compose network with no published ports, the tree mounted read-only; containers, network and volumes are removed afterwards, pass or fail. The tests are split over `E2E_SHARDS` runners (4 by default). Run from the host against an endpoint you already have, it needs Go and tmux; without `S3DUCK_TEST_ENDPOINT` it skips.
 
 Because the tags hide them from `go build ./...`, CI runs `go vet -tags integration ./...` and `go vet -tags e2e ./...` in the fast job as well, so neither suite can silently stop compiling between the slower runs.
 
-CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) is four jobs: lint+unit, MinIO integration, end-to-end (`make e2e`), and a cross-build matrix over every platform the Makefile ships. `make check` runs the lint/unit half locally — gofmt, the three `go vet` passes, the build and the race-enabled tests — but not staticcheck, which has its own target (`make staticcheck`) and needs the `staticcheck` binary installed.
+CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) calls the same make targets, so a local run and a CI run are the same container: `make check` (gofmt, the three `go vet` passes, `staticcheck`, the build and the race-enabled tests), `make test-integration` (with `-race`), `make e2e`, and the full release build. A `v*` tag runs [release.yml](../.github/workflows/release.yml), which builds the artifacts and `SHA256SUMS`.
 
 ---
 
@@ -240,9 +244,12 @@ CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) is four jobs: lint+
 ```
 make test          # unit tests
 make test-race     # unit tests with the race detector
-make check         # gofmt, vet (all three tag sets), build, race tests
-make staticcheck   # the remaining lint CI runs (needs staticcheck installed)
+make check         # gofmt, vet (all three tag sets), staticcheck, build, race tests
+make staticcheck   # staticcheck alone, at the version go.mod pins
 ```
+
+They run in the builder image without a network. `NATIVE=1` runs them with the
+host's own Go instead.
 
 The unit suite needs no network: it covers the pure functions (planners,
 matchers, formatters, parsers) plus a set of guards that assert the code still
@@ -383,14 +390,14 @@ a dialog's answer decides what happens to data:
   limit with an XML-unsafe key among them
 
 ```
-make e2e                  # everything in Docker: MinIO + a runner with Go and tmux
+make e2e                  # everything in Docker: MinIO + the builder image
 make e2e E2E_RUN=Undo     # a go test -run pattern
 ```
 
 `make e2e` is hermetic: MinIO (on a tmpfs) and the runner share a private
 compose network with no published ports, the working tree is mounted
 read-only, and the containers, network and volumes are removed afterwards, pass
-or fail (the runner image is kept as a build cache)
+or fail (the builder image is kept as a build cache)
 ([e2e/docker-compose.yml](../e2e/docker-compose.yml), [e2e/run.sh](../e2e/run.sh)).
 To drive an endpoint you already have from the host instead (Go and tmux
 needed), set `S3DUCK_TEST_ENDPOINT` and run
@@ -474,6 +481,12 @@ and the cross-profile copy's progress counters in
 | `model.rateLimiter.mu` | The token bucket shared by every transfer worker of one `*model.Model` — the open profile's; a cross-profile copy's destination model has its own. |
 
 ### UI update rule
+
+While an editor or a command has the terminal, the app keeps running and may
+redraw at any time (a transfer reporting progress is enough). tcell's `Show`
+never returns on a suspended screen, and holds the lock `Resume` needs, so
+`internal/ui/term` wraps the screen in one that draws nothing until it is
+resumed. Before that, an edit during a background transfer could hang the app.
 
 Any code that modifies a tview widget **must** run on the UI goroutine. Direct widget calls from a background goroutine are a data race and can corrupt the display. Every off-UI update goes through `shell.Do`; nothing outside `ui/shell` calls `App.QueueUpdateDraw` any more, for the reason below.
 
@@ -707,7 +720,7 @@ Concurrency: **download overwrite resolution stays foreground** (`ops.Download`'
 ## Clipboard, undo, activity log
 
 - **Clipboard** (`clip`): `y`/`x` fill it (copy/cut) from the marked/highlighted set via pure `clipItems`; `p` pastes into the current location. `ops.Copy` takes an explicit source bucket, so paste works from the clipboard's origin bucket (cross-bucket). A fill also records the pane it was made in (whose marks a cut-paste clears) and a generation number, so a backgrounded cut-paste that finishes late consumes its own cut and not one yanked while it ran.
-- **Undo** (`lastUndo`, guarded by `undoMu`): the move path and the rename paths record the successful moves; pure `invertOps` swaps src/dst so re-applying reverses them. One-step; `u` confirms then runs the reverse `MoveKeys`. Copy/delete are not undoable. The move is `ops.Copy` with `Move` set, and it hands back only what *actually* moved through its `OnMoved` callback — so a failed item can never reach an undo entry pointing at a destination that was never written, a move where nothing succeeded records no entry at all, and a file item whose destination the user chose to keep ("Skip existing") is not recorded either. A folder item can be partly kept, so each entry carries the move's skip set, and `undoSkip` maps every kept destination key back onto its source key: the undo then leaves both alone instead of copying the kept destination over the untouched source and deleting it. The entry also records the client the move ran through (see *UI update rule*), and finishing an undo settles only its own entry (`settleUndo`), not one a move recorded while it ran. What an undo could not put back — a failure, or a cancel before it got there — stays on as the entry (`undoRemainder`: "Undo the N unfinished item(s) of …"), so `u` retries exactly those; consuming the whole entry left them stranded at the destination with nothing to undo them. What a folder undo still cannot tell apart is an object that was already in the destination folder before the move: the reverse move takes the whole folder, so those come back to the source too (see *Known limitations*).
+- **Undo** (`lastUndo`, guarded by `undoMu`): the move and rename paths record what they moved as `ops.Transfer`s, and `invertOps` turns them round. One-step; `u` confirms, then runs an `ops.PairMove`. Copy/delete are not undoable. `OnMoved` hands back only what *actually* moved: a failed item never reaches an undo entry, and neither does a file whose destination the user chose to keep. A folder's entry lists the exact destination keys the move wrote (`Transfer.Keys`), and its undo moves only those (`MoveKeysOnly`), so objects the user kept, objects that were in the destination before, and objects added since all stay where they are. A folder that stopped part-way is recorded with the keys that did move. The entry also holds the client the move ran through (see *UI update rule*), and finishing an undo settles only its own entry (`settleUndo`), not one a move recorded while it ran. What an undo could not put back — a failure, or a cancel before it got there — stays on as the entry (`undoRemainder`: "Undo the N unfinished item(s) of …"), so `u` retries exactly that.
 - **Activity log**: a capped ring buffer (`appendCapped`, pure) of timestamped entries written by `logActivity` from transfer/copy/move/rename/abort/undo paths; shown newest-first via the palette, and simultaneously appended to a file (see *Persistent activity log and session restore*).
 
 ## Listing columns
@@ -1148,6 +1161,14 @@ Profiles are stored in `~/.config/s3duck-tui/config.json` (mode `0600`), created
   "bookmarks":    [{"name": "photos/2024/", "bucket": "photos", "prefix": "2024/"}],
 
   "aws_profile":      "sso-dev",
+  "secret_store":     "keyring",
+  "secret_cmd":       "",
+  "proxy":           "http://proxy.corp:3128",
+  "ca_bundle":        "~/certs/corp-ca.pem",
+  "addressing":       "path",
+  "request_payer":     false,
+  "dualstack":        false,
+  "accelerate":       false,
   "anonymous":        false,
   "public_buckets":   ["noaa-ghcn-pds"],
   "read_only":        false,
@@ -1202,7 +1223,12 @@ is cleared only once that rename succeeded. The save the app makes on its own,
 the last location, goes through `SaveLocation` instead and never rewrites the
 list (see *Persistent activity log and session restore*).
 
-`secret_key` and `session_token` are stored in plaintext. The file has `0600` permissions (owner-readable only), but there is no OS-keychain integration. Future work: `github.com/zalando/go-keyring` — less pressing now that `aws_profile` stores no key material at all, though still the answer for a static MinIO key.
+`secret_key` and `session_token` are stored in plaintext, in a file with `0600` permissions (owner-readable only), unless the profile says otherwise:
+
+- `secret_cmd` runs the user's command (`internal/profile/secret.go`) when the client first needs its keys. It is an `aws.CredentialsProvider` behind the SDK's credentials cache, so a JSON reply with `expires` is refreshed about a minute before it runs out. The command is split by `usercmd.Split` and run without a shell; an error quotes its stderr and never its stdout.
+- `secret_store: "keyring"` reads the key from the OS store (`internal/profile/keyring.go`) through the program the platform ships — `secret-tool`, `security`, PowerShell — because a library would bring cgo or D-Bus into the static builds. Secrets go to those programs on stdin, never as an argument other users could see in `ps`. The macOS and Windows backends are not covered by the automated tests.
+
+Moving a key is two-phase (`profile.PrepareSecret`): it is written to the new place, or the new command is proven to work, then the config is saved, and only then is it removed from the old place. A failure in between leaves the key in both places rather than in neither. Everything that uses the keys asks the client for them (`Model.CurrentCredentials`), not the profile's fields, which may be empty.
 
 Three more files, all optional — `keys.json` beside it, the other two under the state directory (they stay there even with `--config`):
 
@@ -1220,9 +1246,11 @@ Three more files, all optional — `keys.json` beside it, the other two under th
 
 A profile opens (`NewModel` → `GetConfig`) with a custom endpoint resolver over its `base_url`, `HostnameImmutable: true` so the SDK never rewrites the URL, and the profile's region as the signing region.
 
-On every bucket entry — `Down` from the bucket list, `jumpTo`, `navigateTo` — and for every endpoint, not only AWS, `RefreshClient` asks `GetBucketLocation` for the bucket's actual region, normalizes legacy constraint values (`""` → us-east-1, `"EU"` → eu-west-1), overwrites the model's region (`m.Cf.Region`) with the answer and rebuilds the client. The answer is cached per bucket for the life of the `Model`, and a bucket in the region the client is already pinned to rebuilds nothing; a rebuild keeps the HTTP client (its connection pool) and the credentials provider (its cache, so an assume-role or SSO profile does not go back to STS on every bucket entry). For a `base_url` containing `amazonaws.com` the rebuild passes only the region, so the new client uses the SDK's own regional endpoint rather than `base_url`; that is what avoids redirect loops for cross-region bucket access. For any other endpoint it keeps the custom resolver and only the signing region changes.
+A `Model` keeps one client per region (`internal/model/clients.go`), all sharing the profile's HTTP connections and credentials, and remembers which region each bucket is in. On every bucket entry — `Down` from the bucket list, `jumpTo`, `navigateTo` — and for every endpoint, not only AWS, `RefreshClient` asks `GetBucketLocation` for the bucket's region and normalizes legacy constraint values (`""` → us-east-1, `"EU"` → eu-west-1). The answer is cached for the life of the `Model`, and every call about a bucket goes through the client for its region. For a `base_url` containing `amazonaws.com` that client uses the SDK's own regional endpoint rather than `base_url`, which is what avoids redirect loops; for any other endpoint only the signing region differs.
 
-If the lookup or the rebuild fails, `RefreshClient` leaves the existing client and region **untouched** and returns the error, which the navigation shows as a "Failed to resolve bucket region" toast before carrying on — the old behaviour silently pinned everything (including `CreateBucket`) to a guessed `us-east-1`, turning one denied `s3:GetBucketLocation` into a stream of baffling redirect errors. Two consequences of running it everywhere: a backend that does not implement `GetBucketLocation` shows that toast on every bucket entry, and because a *successful* lookup overwrites the model's region, `CreateBucket` — which sends that region as its location constraint — creates a new bucket in the region of the last bucket entered rather than the profile's (see *Known limitations*).
+If the lookup fails, nothing is recorded, the bucket's calls keep using the profile's region, and the navigation shows a "Failed to resolve bucket region" toast before carrying on. A backend that does not implement `GetBucketLocation` therefore shows it on every bucket entry.
+
+There used to be a single client, re-pointed at each bucket as it was entered. Anything aimed at another bucket (a copy's destination, a tracked restore, a new bucket) was then sent to whichever region was visited last.
 
 ### Prefix normalization
 
@@ -1339,17 +1367,23 @@ files uploaded with different part sizes never group) and **sync**, which had
 no content comparison — and S3's additional checksums were adopted to close
 all three.
 
-They close less than this section used to claim. A checksum on an object
-written in one request is a whole-object hash: that gives sync a real content
-comparison and makes an SSE-KMS object verifiable. But the checksum S3 stores
-for a *multipart* upload is a checksum of the parts' checksums — like the ETag
-it depends on the part split, and no whole-file hash can match it. Every upload
-larger than the uploader's part size (5 MiB at the smallest) is multipart, so
-for exactly the large files that motivated this, `checksum_algo` buys S3-side
-checking of each part on the way in, not a verifiable download; and the
-duplicate finder's blind spot stays open for the same reason (composite
-checksums agree only when the parts split alike). Multipart *copies* carry no
-additional checksum at all (see *Large copies*).
+A checksum on an object written in one request is a whole-object hash: that
+gives sync a real content comparison and makes an SSE-KMS object verifiable.
+The checksum of a *multipart* upload is usually a checksum of the parts'
+checksums, which like the ETag depends on the part split, so the duplicate
+finder's blind spot stays open (such checksums agree only when the parts split
+alike). Multipart *copies* carry no additional checksum at all (see *Large
+copies*).
+
+A download can still be checked against one (`internal/model/composite.go`),
+because the split can be found out: S3 lists the parts with their sizes when
+the object has part checksums, and otherwise the size of the first part gives
+the rest. The local file is hashed part by part the same way and the result
+compared, against the stored checksum or against the `-N` ETag. An object that
+declares its multipart checksum to cover the whole (`FULL_OBJECT`, as CRC64NVME
+always does) is compared directly. The verify report names the method. What
+is left is reported as not verifiable: a split that cannot be determined, or an
+SSE-KMS object without an additional checksum.
 
 `ObjectChecksum` reads the stored checksum through `GetObjectAttributes` —
 the only API that reports one — and falls back to a `HeadObject` ETag when a
@@ -1442,32 +1476,38 @@ one round trip, though: a public `CreateBucket` makes two (the bucket, then its
 policy), and `PresignGetURL` none — it signs locally. `GetConfig`'s
 `LoadDefaultConfig` is the same case.
 
-## The failure ledger (`internal/controller/opresult.go`)
+## The failure ledger (`internal/ops`)
 
 Every multi-item operation correctly collected failures instead of aborting on
 the first one — and then threw them away: the report printed the first eight
 and "…and N more", and once dismissed there was no way to see the rest, let
 alone act on them.
 
-`opResult` keeps every failure with the flow's own descriptor (`retryItem.target`,
-opaque here and type-asserted back by the retry callback that owns it). The
-report then offers **Retry failed**, which re-enters the same flow with only
-the failed units — a 5000-file sync that lost twelve objects to a flaky link
-costs twelve operations, not another full plan — and **Export list**, which
-writes all of them to a file, since a `tview.Modal` cannot scroll. `text()` is
-pure, so the wording of a partial failure is testable.
+Every long flow is now an `ops.Operation`, and `ops.Result` keeps every failure
+with its label and error. The operation attaches a `Retry` operation covering
+exactly the failed units, and `flows.Runner` renders **Retry failed** and
+**Export list** in the report. A 5000-file sync that lost twelve objects to a
+flaky link costs twelve operations, not another full plan. The export exists
+because a `tview.Modal` cannot scroll; `writeFailureReport`
+(`internal/controller/failures.go`) writes it to the download directory. An
+upload stops at its first error, so it has one failure and no retry.
 
-`opResult` itself now backs only the flows still written in the controller:
-delete and batch rename (both with Retry and Export), and the trash restore
-(Export only — no Retry). The operations that moved to `internal/ops` —
-download, upload, copy/move/paste, sync, purge, the bulk metadata / tag /
-storage-class batch (`ops.Batch`) and the archive — carry the same idea in
-`ops.Result`: the operation attaches a `Retry` operation covering exactly the
-failed units, and `flows.Runner` renders both buttons, exporting through
-`opResult`'s writer. An upload stops at its first error, so it has one failure
-and no retry. Two flows have neither button: a cross-profile copy lists its
-first eight failures in the report and "...and N more", and an undo lists
-every failure in its report with nothing to act on.
+Four operations cover what the controller used to open-code:
+
+- **`ops.PairMove`** moves a list of objects, each to a place of its own: an
+  undo, a batch rename, a restore from the trash. Files that share a bucket
+  pair go through `TransferFiles` as one batch. Two sources with the same
+  destination (two trash copies of one key) run in order instead.
+- **`ops.Delete`** deletes files a thousand to a request, and folders and
+  buckets one by one. `TrashKey` diverts it to the trash.
+- **`ops.Undelete`** removes delete markers.
+- **`ops.CrossCopy`** streams objects to another profile through a pool of
+  workers, holding one transfer-queue slot. A move deletes each source object
+  only after its own copy has landed, and the folder markers only when
+  everything made it.
+
+A cancel is never counted as a failure, so it offers no retry of an arbitrary
+part of the work.
 
 ## Profile identity and read-only (`internal/controller/guard.go`)
 
@@ -1484,6 +1524,17 @@ point (rather than a mode every action would have to interpret) and it names
 the action it refused, because "nothing happened" is the failure mode it
 replaces. The cross-profile copy checks the *destination* profile's flag: that
 copy writes there and only reads here.
+
+Below that sits a second guard, for the call somebody forgets.
+`internal/model/guard.go` adds a middleware to every S3 client of a read-only
+profile, and it returns `model.ErrReadOnly` before anything is signed or sent,
+presigned uploads included. It works from an allow-list — `Get*`, `Head*`,
+`List*` and `SelectObjectContent` — so an operation added by a later SDK is
+refused until somebody decides otherwise. The TUI, the headless commands and a
+cross-profile destination all build their client through
+`profile.ModelConfig`, so all three get it. `guard_test.go` calls every
+writing method of `Model` and fails when a new method is not classified as a
+reader or a writer.
 
 ## Background transfer notices (`internal/controller/notify.go`)
 
@@ -1813,6 +1864,48 @@ back from a restore as STANDARD, whatever class it had; and an archived
 cannot be trashed either — S3 refuses the copy (`InvalidObjectState`) and the
 delete reports that object as failed.
 
+## Resumable uploads (`internal/model/mpu.go`)
+
+A download always kept its partial file; an upload that was cut off threw away
+what it had sent. From 64 MiB (`ResumeUploadMinSize`) an upload now runs its own
+multipart upload instead of the SDK's uploader, and an interrupted one stays
+open on the server with a record of it in the state directory.
+
+Uploading again resumes only when everything still agrees: the same endpoint,
+bucket and key, the same local path, size and modification time, the same
+write options, and an upload the server still lists. Each part the server has is hashed
+locally and compared before it is skipped, so a file edited in place is never
+completed out of two versions. Anything else starts over, after aborting the
+old upload. Below the threshold nothing changed: an unfinished upload is
+aborted.
+
+The cost is parts billed on the server for uploads nobody goes back to. Hence
+the note on a cancelled transfer, the *paused* mark in `, m`, and
+`DropStaleUploads`, which aborts recorded uploads older than a week when a
+profile that may write is opened. It touches only uploads recorded on this
+machine, never one somebody else has open.
+
+## Access, locks and bucket rules
+
+`internal/controller/access.go`, `locks.go` and `bucketrules.go` are the
+screens; the rules themselves are in `internal/model` (`acl.go`, `lock.go`,
+`bucketrules.go`) and tested there.
+
+- An ACL alone does not say whether an object is public, so the bucket's side
+  (policy, public access block, object ownership) is always read and shown with
+  it. The details panel asks for an ACL only once the cursor has rested, keeps
+  the answer by key and ETag, and stops asking a bucket whose endpoint has
+  none.
+- `ObjectLock.CheckRetention` refuses what S3 would refuse before asking, so a
+  retention that cannot be undone is never sent by mistake. The governance
+  bypass is sent only when the change needs it.
+- Lifecycle and CORS documents are parsed strictly: an unknown field is an
+  error, since a misspelt one would otherwise be dropped in silence and the
+  rule saved without it. `Effects` puts a rule in words. A save re-reads the
+  rules first and is refused if they are not the ones the edit started from;
+  S3 has no conditional write for them, so a change in the moment between is not
+  caught.
+
 ## Keymap (`internal/controller/keymap.go`)
 
 The browser's key space was full: `Ctrl+A`–`Ctrl+Y` almost without a gap, and
@@ -1922,7 +2015,12 @@ hold a hundred thousand of them. (A `*` in the pattern is tried as the wildcard
 before it is tried as a character, or a key holding a literal `*` at that
 position consumed the wildcard and failed to match.)
 
-Only `re:` can fail to compile, and each consumer treats that according to what
+Conditions on size, age, date, class and type (`match.Query`,
+`internal/match/query.go`) sit beside the name pattern. A query without one is
+read exactly as before, spaces included. Something a listing does not know
+does not match, which is why a size condition hides folders.
+
+A pattern (`re:`) or a condition can be unreadable, and each consumer treats that according to what
 an empty answer would mean. The live filter degrades to *matching nothing*, and
 the pane title marks it `(bad pattern)` — the mode, not the compiler's reason:
 silently ignoring the query would look like the filter had been applied and
@@ -2028,15 +2126,15 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | Area | Description |
 |---|---|
 | ~~Navigation race~~ | **Fixed.** The live fields it described (`c.currentBucket`, `c.restoreNext`) no longer exist: a pane is now a `session.Pane` with one mutex over its whole location, and `Down()`/`jumpTo`/`navigateTo` capture the `*session.Pane` on the UI goroutine before spawning. A Tab during a slow bucket-open therefore cannot redirect a navigation into the other pane, and `Pane.Enter` writes bucket, prefix and cursor target under one lock so no reader sees the new bucket paired with the old prefix. Listings, copy/move, cut-paste and rename capture their pane the same way (see *Dual-pane*). |
-| ~~No retries on upload~~ | **Fixed.** Every upload path (`UploadFile`, and through it `UploadTargets` and sync; `CrossCopy`) shares `newUploader`, which installs the SDK's standard retryer (`uploadMaxAttempts` = 3) and sizes parts to fit S3's 10 000-part limit. Retries are safe because the uploader buffers each part of a non-seekable body before sending it, so a retry resends the buffered part rather than re-reading a consumed stream. An upload still stops at its first failed file, with no Retry button. |
+| ~~No retries on upload~~ | **Fixed.** Every upload path (`UploadFile`, and through it `UploadTargets` and sync; `CrossCopy`) shares `newUploader`, which installs the SDK's standard retryer (`uploadMaxAttempts` = 3) and sizes parts to fit S3's 10 000-part limit. Retries are safe because the uploader buffers each part of a non-seekable body before sending it, so a retry resends the buffered part rather than re-reading a consumed stream. An upload still stops at its first failed file, with no Retry button; a large one goes on from where it stopped when started again. |
 | **Sequential per-file overwrite** | Overwrite decisions block Phase 1 completion. For a large selection with many conflicts the user answers before any download starts — one dialog per conflict unless *Overwrite All* or *Skip All* settles the rest at once. |
 | **Remote→remote sync progress is per object** | The transfer happens inside S3, so the client sees only completed operations: the byte gauge advances by each object's size when its copy is acknowledged, with nothing in between — a single 50 GiB object reads 0% until it is done. |
 | **Cross-bucket copy/move is same-endpoint only** | `CopyKeys` / `MoveKeys` take separate source/destination buckets and issue a server-side copy, so both buckets must be reachable through the one configured endpoint. This covers any single S3-compatible endpoint (MinIO/Ceph) and same-region AWS. Copying between AWS buckets in *different regions* is not handled (the client stays pinned to the source region); across *profiles*, `>` streams through the client instead. |
 | **Copies land in STANDARD; archived objects cannot move** | A server-side copy that names no class is written as STANDARD — so a `STANDARD_IA` or `INTELLIGENT_TIERING` object is STANDARD after a move or a rename, and comes back from a trash-and-restore as STANDARD. GLACIER / DEEP_ARCHIVE objects cannot be copied, moved, renamed or trashed until restored: S3 answers `InvalidObjectState`. Only the in-place rewrites (storage-class change, metadata save, version restore) name a class, to keep or set it. |
-| **`CreateBucket` uses the last bucket's region** | `RefreshClient` overwrites the model's region on every bucket entry, and `CreateBucket` sends that region as its location constraint, so a new bucket is created where the last bucket entered lives, not in the profile's region. |
+| ~~`CreateBucket` uses the last bucket's region~~ | **Fixed.** Clients are kept per region (`internal/model/clients.go`), so entering a bucket no longer changes the profile's; a new bucket is created there unless the form names another. |
 | ~~Copies fail above 5 GiB~~ | **Fixed.** Sources over `MultipartCopyThreshold` are copied part by part with `UploadPartCopy` (see *Large copies*). |
 | **Multipart copies carry no additional checksum** | `UploadPartCopy` cannot send part checksums, so a copy over 5 GiB is created without `checksum_algo` (declaring it made every such copy fail). The copy is reported as not verifiable afterwards. |
-| **Resume is for large downloads only** | (Across runs. Within one, any `OpenObject` stream resumes a broken body in place; see *Resume*.) Objects of 8 MiB or more keep a partial (`.name.<hash>.s3duck-part` + `.s3duck-resume`) when cancelled, failed or quit, and resume from it; smaller ones restart, their temp file removed. A partial nobody resumes stays (hidden) until the same object is downloaded to the same place again. Two instances downloading one object to one place at once would share a partial; nothing locks it. Archives (`, z`) do not resume. |
+| **Resume is for large transfers only** | (Uploads from 64 MiB: see *Resumable uploads*. For downloads, across runs. Within one, any `OpenObject` stream resumes a broken body in place; see *Resume*.) Objects of 8 MiB or more keep a partial (`.name.<hash>.s3duck-part` + `.s3duck-resume`) when cancelled, failed or quit, and resume from it; smaller ones restart, their temp file removed. A partial nobody resumes stays (hidden) until the same object is downloaded to the same place again. Two instances downloading one object to one place at once would share a partial; nothing locks it. Archives (`, z`) do not resume. |
 | ~~Sync compares size + mtime, not content~~ | **Fixed (optional).** The sync form's *Compare content by checksum* fills `SyncEntry.Sum` from the object's stored whole-object checksum (or its plain-MD5 ETag) and a locally computed one, and `syncer.Plan` compares those when both sides agree on the algorithm. It costs one request per remote object and a full read per local one, so it is a choice rather than the default; paths where either side cannot produce a comparable sum fall back to size+mtime. |
 | **An upload sync straight after a download sync re-uploads** | A downloaded file's local mtime is its download time, which is newer than the object's `LastModified`. Reversing the direction therefore sees "source is newer" for every file and re-sends them once (sizes are equal, so nothing is corrupted, and the second reversal is a no-op). This matches `aws s3 sync` semantics; the dry-run plan shows it before anything moves — and *Compare content by checksum* avoids it entirely. |
 | ~~Sync applies one operation at a time~~ | **Fixed.** `ops.Sync` uses a worker pool (4 wide, or the profile's `transfer_workers`) with a writes-then-deletes barrier (see *Sync* above). |
@@ -2057,7 +2155,6 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | **Profile export leaves the secrets to fill in** | By design: the secret key and any session token are placeholders. mc takes no session token on `alias set` and cannot read `~/.aws`, which the export says rather than working around. |
 | **Metadata edits rewrite the object** | A metadata save is a server-side copy onto the same key. On a versioned bucket that creates a new version; the ETag may also change for multipart objects (and always does when the object is large enough to take the multipart-copy path, which re-chunks it). |
 | **Undo and sync do not prompt before overwriting** | Copy, move, rename, paste, upload and trash restore confirm first (see *Overwrite confirmation*). Sync is exempt because its dry-run plan already lists the updates; undo because it has its own confirmation and restores objects to where they just were — leaving alone whatever the original move skipped. An undo belongs to the profile its move ran in; anywhere else `u` says "Nothing to undo in this profile". In-place rewrites (metadata, storage class, version restore, editor save) do not prompt either. |
-| **A folder undo also moves pre-existing objects** | Undoing a folder move reverses the whole destination folder, so objects that were already in it — ones the move did not conflict with — are moved back into the source folder too. Nothing is lost (their keys did not exist at the source), but they end up where they never were. A per-object undo would need `MoveKeys` to report the exact keys it wrote. |
 | **The inactive pane keeps its previous column layout** | `renderList` renders the active pane, so right after `Ctrl+O` the other pane still shows columns sized for the previous width. It self-heals the moment you `Tab` to it (`swapAndFocus` re-fetches and re-renders). Fixing it properly needs a render path that can target a pane other than the active one. |
 | ~~Summary top-10 cap~~ | **Fixed.** The graph folds everything past the top ten into one disclosed row, and the usage browser (`G`) walks the whole tree without a cap. |
 | ~~Cancellation doesn't reach listing phases~~ | **Mostly fixed.** Context is plumbed through `List`/`ListObjects`/`ListBuckets`/`Delete`/`EmptyBucket`/`ListRemoteEntries`/`ResolveDownloadObjects`/`PlannedCopyKeys`, and every scan (delete sizing, download resolution, summary, usage, duplicates, search, sync, compare) runs behind a cancellable wait modal. The exception is the overwrite pre-scan: its `PlannedCopyKeys` listing runs on `context.Background()` behind an uncancellable wait (see *Streamed, cancellable listings*). |
@@ -2065,7 +2162,9 @@ directory (`w`), the latter for the SSH sessions where no clipboard exists.
 | **The local pane never deletes, renames or creates locally** | It browses, marks and uploads, and a download with it open lands in its directory; it does not delete, rename or create. Deliberate: those keys have S3 meanings, and a mis-aimed one outside the bucket is beyond anything this app can undo. A move across the pane boundary is refused for the same reason. |
 | **Local-pane navigation gaps** | A history entry is a bucket and a prefix, so back/forward does nothing in a local pane — replaying a remote entry there used to attach a bucket while the directory stayed, a hybrid whose Ctrl+U uploaded into a bucket shown nowhere. And opening the local pane (`l`) from single-pane mode after dual mode was used before reopens pane 1 at its old location rather than at the current one (a pane 1 that was already local is simply shown again). |
 | **A trashed object still costs storage** | Safe delete is a move, not a removal: the objects stay in the bucket — in STANDARD, whatever class they had, since the move is a copy that names none — until the trash is emptied. On a versioned bucket the move also leaves a delete marker at the original key. |
-| **Verification cannot cover every object** | Only a whole-object checksum or a plain-MD5 ETag can be compared. A multipart object — whose stored checksum, if any, is a checksum-of-parts — and an SSE-KMS object without an additional checksum can only be compared by size, and `VerifyLocalFile` says which rather than comparing a hash that could never match. `checksum_algo` makes objects written in one request verifiable (SSE-KMS ones included); it cannot do that for multipart uploads, which is every upload over the part size. |
+| **Verification cannot cover every object** | A multipart object is verified by repeating its part split; where the split cannot be found out, and for an SSE-KMS object without an additional checksum, only the size can be compared, and `VerifyLocalFile` says so rather than comparing a hash that could never match. |
+| **Object ACLs are canned** | The access dialog shows every grant but writes only `private` and `public-read`. There is no bulk read of ACLs in S3, so *Find public objects* costs a request per object. MinIO does not implement object ACLs, so the test suites cover the dialog and the bucket policy, not a really public ACL. |
+| **Paused uploads cost storage** | An interrupted upload of 64 MiB or more keeps its parts on the server until it is resumed, aborted (`, m`) or a week old when its profile is next opened. Nothing removes it if the profile is never opened again; a lifecycle rule (the dashboard's template *Abort incomplete multipart uploads after 7 days*) does. |
 | **Download verification runs after the rename** | The file is checked at its target name, so on a mismatch with Overwrite chosen the previous file has already been replaced and the corrupt one stays in its place — reported as a failure, but not rolled back. |
 | **`GetObjectAttributes` support varies** | S3-compatible backends may not implement it; `ObjectChecksum` then falls back to the HEAD ETag, which limits verification to single-part objects. Reported, not silently degraded. |
 | **The keymap covers the browser only** | `keys.json` rebinds the browser's actions; the profiles screen and the modal overlays keep their built-in keys. Rebinding a chord the modals also use (Esc, Enter) affects only the browser. |
@@ -2440,11 +2539,8 @@ version stays 0.10.2.
   had declined, performed in reverse. A folder move, rename or batch rename
   with a partial skip was undone wholesale the same way. A skipped file item is
   no longer recorded (nor counted as done — it is counted once, in Skipped),
-  and every undo entry now carries the move's skip set (`ops.Transfer.Skip`,
-  `transferPair.skip`), which `invertOps`/`undoSkip` map onto the reverse
-  direction so the kept objects stay where they are. One gap remains, in
-  *Known limitations*: a folder undo still moves back objects that were already
-  in the destination folder.
+  and a folder's undo entry now lists the keys the move wrote, so the kept
+  objects stay where they are.
 - **A local-pane upload sent the pane's whole directory.** Ctrl+Y over one
   marked file in `~` uploaded all of `~`. The upload port took a directory to
   walk, the controller handed it the directory the selection sat in, and the
@@ -2628,7 +2724,7 @@ been checked against the code or the dependency underneath:
   closed the cancellation item and that the remaining bucket-level calls are
   one round trip each; the overwrite pre-scan is still uncancellable, and
   `BucketConfig` makes four. **The failure ledger** listed five flows using
-  `opResult`; it backs three.
+  the controller's own result type; it backed three (and is gone now).
 - **The trash** "keeps its storage class"; it lands in STANDARD. **The
   palette** was said to be generated from the keymap; it is a hand-written
   list. **`make check`** does not run staticcheck. **Restore status** is shown
@@ -2890,17 +2986,27 @@ host but Docker:
 | FreeBSD `pkg(8)` package (amd64, any FreeBSD release) | `build/*.pkg` |
 | Windows NSIS installer (Program Files, Start menu, optional PATH, uninstaller) | `build/*-setup.exe` |
 
+Every other target (`make build`, `check`, `debs`, a single platform …) runs in
+the same image; `make help` lists them. `NATIVE=1` runs one on the host
+instead, which then needs Go and, for the packages, `dpkg-deb`, `rpmbuild` and
+`makensis`.
+
 What makes it hermetic: the Go image is pinned by digest, apt installs exact
 versions from a fixed `snapshot.debian.org` date, Go modules are downloaded and
 verified against `go.sum` when the image is built, and the build itself runs
 with `--network none`, `GOPROXY=off` and `GOTOOLCHAIN=local`, as the invoking
-user (outputs are not root-owned). Package timestamps come from
-`SOURCE_DATE_EPOCH` (the last commit's time), so the `.deb`, `.rpm` and `.pkg`
-files are byte-for-byte reproducible. The recipes live in `packaging/`
-(`Dockerfile`, `rpm/s3duck-tui.spec`, `freebsd/mkpkg.sh`,
-`windows/s3duck-tui.nsi`); `make release` runs the same build directly on a
-host that has `dpkg-deb`, `rpmbuild` and `makensis`, and `make binaries` builds
-only `dist/`.
+user (outputs are not root-owned). Only `make tidy`, whose job is to resolve
+modules, gets a network. Timestamps come from `SOURCE_DATE_EPOCH` (the last
+commit's time), so a rebuild gives the same bytes. The dependencies are pinned
+in `go.mod` / `go.sum`, `staticcheck` among them as a Go tool.
+
+The recipes live in `packaging/` (`Dockerfile`, `build.mk`,
+`rpm/s3duck-tui.spec`, `freebsd/mkpkg.sh`, `windows/s3duck-tui.nsi`).
+`SHA256SUMS` covers every artifact, and `make manifests` writes Homebrew, AUR
+and Scoop files from it. The packages install the shell completions.
+
+The three `build-*.sh` scripts below are apart from all this: they build with
+the host's own Go.
 
 ### Plain build
 
@@ -2916,7 +3022,7 @@ go build -ldflags "-linkmode external -extldflags -static" ./cmd/s3duck-tui
 
 ### Building a deb package
 
-What it takes: Go (the version `go.mod` names, 1.23 or newer) and `dpkg-deb`,
+What it takes: Go (the version `go.mod` names) and `dpkg-deb`,
 which ships with `dpkg` on any Debian or Ubuntu system. `build-deb.sh` links a
 native-architecture binary statically through the C toolchain, so it also
 wants `build-essential`; cross-architecture builds, and the Makefile's `deb-*`
@@ -2982,7 +3088,7 @@ The full feature list. Sections named in *italics* (*Configuration*, *Command li
 18. **Object clipboard** — yank/cut objects (`y`/`x`) and paste (`p`) into any folder or the other pane (cross-bucket aware)
 19. **Undo** the last move/rename (`u`), in the profile it happened in; objects a "Skip existing" left alone stay where they are
 20. **Search across all buckets** (checkbox in the Ctrl+F prompt); results jump straight to the matching object in its bucket
-21. **Abort incomplete multipart uploads** (`, m`) and a **bucket dashboard** (`, b`): region, versioning, default encryption, object lock, public access block, tags, lifecycle rules, replication, CORS, website hosting, event notifications, access logging and the bucket policy, read in parallel. Each section says whether it is configured, unset, **not supported by this endpoint** or **access denied** — never a default it could not confirm. `t` edits the bucket's tags (refused when it carries `aws:` system tags, which a rewrite would lose), `v` turns **versioning** on or suspends it (behind a confirmation that says what each means; refused when the state could not be read or MFA delete is on), `r` reloads. Both are also in the command palette
+21. **Abort incomplete multipart uploads** (`, m`) and a **bucket dashboard** (`, b`): region, versioning, default encryption, object lock, public access block, tags, lifecycle rules, replication, CORS, website hosting, event notifications, access logging and the bucket policy, read in parallel. Each section says whether it is configured, unset, **not supported by this endpoint** or **access denied** — never a default it could not confirm. `t` edits the bucket's tags (refused when it carries `aws:` system tags, which a rewrite would lose), `e` / `d` edit and delete the lifecycle and CORS rules, `v` turns **versioning** on or suspends it (behind a confirmation that says what each means; refused when the state could not be read or MFA delete is on), `r` reloads. Both are also in the command palette
 22. **Operation activity log** — the current session in-app (`, a` or the palette), and a persistent copy on disk (see 48)
 23. **Sync** (Ctrl+E) — mirror in any of four directions: local → remote, remote → local, **local ⇄ remote** (two-way, see *Two-way sync*), or **remote → remote** (bucket/prefix to bucket/prefix, server-side copies). Always preceded by a mandatory dry-run plan (create / update / delete, per-file reason, total bytes); optional deletion of extraneous objects at the destination. Applied by a worker pool (4 wide, or the profile's `transfer_workers`), writes before deletes. **Exclude patterns** filter both sides before the diff (`node_modules, *.tmp, re:^\.git$`): plain text is a case-insensitive substring tested against the relative path and each of its segments (plain `.git` would also exclude `.github/`), `*` / `?` make a glob, `re:` a regex. The list is split on every comma, so a regex cannot contain one, and a pattern that does not compile stops the run instead of matching nothing. An optional **checksum comparison** replaces size+mtime with real content comparison. A symbolic link to a file is synced as that file; a link to a directory (or a dangling one) is not followed, and paths under it are left out on both sides, as an exclude would leave them
 24. **AWS credentials, delegated or static** — name a `~/.aws` profile and the AWS SDK resolves it on every use, which makes **SSO, assume-role and `credential_process` profiles work and stay refreshed** (a stored session token cannot). Static keys with an optional `session_token` still work; `Ctrl+I` on the profiles screen imports either kind from `~/.aws/credentials` / `~/.aws/config`
@@ -3001,11 +3107,11 @@ The full feature list. Sections named in *italics* (*Configuration*, *Command li
 37. Custom endpoints and self-signed TLS support (`ignore_ssl`)
 38. **Local pane** (`l`; pressed in the local pane, it closes it) — point one dual-pane side at a directory and browse it with the same columns, sort, filter and multi-select as a bucket; `Ctrl+Y` from it uploads exactly the marked files and folders to the other pane's prefix, and `Ctrl+Y` (or `Ctrl+D`) from the remote side downloads into that directory. The local pane never deletes, renames or creates: it is a transfer endpoint, not a file manager. Actions that only mean something against an object — properties, presigned links, versions, metadata, Ctrl+U and the rest — say so instead of acting on the local file, and back/forward history does nothing there
 39. **Usage browser** (`G`) — one recursive listing, then drill down through the prefix tree by size: share bars, object counts and a **storage-class breakdown** at every level, `g` to jump to any node in the browser. The flat top-10 summary (Ctrl+G) now discloses what it folded away instead of truncating silently
-40. **Preview** (`P`) — read-only look at the head of any object through a **ranged GET**, so previewing a 40 GiB log costs one small request. The head is shown the way it reads best: **gzip and zstd** are decoded on the fly (a `.gz`/`.zst`/`.tgz` gets a 256 KiB window, since a compressor's first block can be larger than 64 KiB), **JSON** is pretty-printed (a truncated head is re-indented token by token, and labelled as not validated), **CSV/TSV** become aligned columns with the header highlighted (up to 64 columns; a wider head is shown as text), and a **tar** (or `.tar.gz`) lists its entries like `tar tv`. Binary content is a hexdump; `r` switches between the formatted and the raw text, and `e` hands the object to the editor
+40. **Preview** (`P`) — read-only look at the head of any object through a **ranged GET**, so previewing a 40 GiB log costs one small request. The head is shown the way it reads best: **gzip and zstd** are decoded on the fly (a `.gz`/`.zst`/`.tgz` gets a 256 KiB window, since a compressor's first block can be larger than 64 KiB), **JSON** is pretty-printed (a truncated head is re-indented token by token, and labelled as not validated), **CSV/TSV** become aligned columns with the header highlighted (up to 64 columns; a wider head is shown as text), and a **tar** (or `.tar.gz`) lists its entries like `tar tv`. Binary content is a hexdump; `r` switches between the formatted and the raw text, and `e` hands the object to the editor. It pages through the whole object from either end, searches the page (`/`) and follows an object that is still being written (`F`)
 41. **Version diff** (`D` in the version browser) — unified diff of any old version against the current one. Bounded by line count rather than by bytes (the comparison is quadratic in lines): a pair too large to diff in memory is declined with both counts named, rather than taking the app down
 42. **Read-only profiles** — a per-profile flag that refuses every mutating action, and a header that always names the open profile, its endpoint and its read-only state, so "which account is this?" is answerable without leaving the browser
 43. **Safe delete (trash)** — a per-profile mode where delete, from the browser or the duplicate finder, becomes a server-side move into `.s3duck-trash/<timestamp>/`; `R` restores objects to the keys they came from — through the same overwrite confirmation as any other remote write, since the original key may hold something newer by then. Deleting a whole bucket, a version or something already in the trash, and emptying the trash, are real deletes; a sync leaves the trash prefix out of both sides, so its delete-extraneous pass (whose deletes are real) never reaches it
-44. **Checksums** — ask S3 to verify a `CRC32C` / `CRC32` / `SHA256` / `SHA1` checksum on writes (all but copies above 5 GiB), verify a downloaded file against it automatically or on demand (`V`), and get a straight answer where no comparison is possible: a multipart object's checksum-of-parts and the ETag of an SSE-KMS object are reported as not verifiable rather than as a mismatch. Optional per-profile **server-side encryption** (SSE-S3 / SSE-KMS)
+44. **Checksums** — ask S3 to verify a `CRC32C` / `CRC32` / `SHA256` / `SHA1` checksum on writes (all but copies above 5 GiB), verify a downloaded file against it automatically or on demand (`V`), and get a straight answer where no comparison is possible: a multipart object is checked by repeating its part split, and what cannot be compared (the ETag of an SSE-KMS object) is reported as not verifiable rather than as a mismatch. Optional per-profile **server-side encryption** (SSE-S3 / SSE-KMS)
 45. **Retry failed / export list** — download, upload, copy, move, paste, sync, delete, batch rename, purge and bulk metadata / tag / storage-class edits keep their failures and can write the full list to a file instead of showing the first eight and forgetting the rest; all of them but upload, which stops at its first error, also offer **Retry failed** for exactly those units. Restore from the trash exports but does not retry; cross-profile copy names the first eight failures and offers neither, and undo lists its failures with neither. A job you sent to the background never shows that report, so its failures are written to the activity log instead
 46. **Background transfer notices** — a header badge while transfers run, plus a transient notice, a terminal bell and a **desktop notification** when a backgrounded one finishes, or a tracked Glacier restore becomes readable (none for a job you cancelled); no modal steals focus from what you moved on to. **Quitting** while transfers run asks first, then cancels them and lets each clean up (partial files removed, unfinished uploads aborted) before exiting. Notifications go through `notify-send` / `osascript` on a desktop, or through the terminal itself (OSC 9 / OSC 777) — see *Notifications*
 47. **Configurable keymap** — every browser-screen action has a name (see *Action names*) and can be rebound in `~/.config/s3duck-tui/keys.json`, with a **leader key** (`,`) opening a second namespace; the in-app hotkey panel is generated from the live keymap, so it cannot drift from what the keys do
@@ -3031,10 +3137,16 @@ The full feature list. Sections named in *italics* (*Configuration*, *Command li
 67. **New object from `$EDITOR`** (`n`) — name a key (the box starts at the current folder), write it in your editor, and it is uploaded with a Content-Type derived from the name and the profile's encryption and checksum settings. It only ever creates: an existing key is refused before the editor opens and checked again before the upload, and a refusal after the editor ran keeps your text in a temp file the error names. An empty file creates nothing
 68. **Image preview** — `P` on a PNG, JPEG, GIF, WebP or BMP (by name, or by the Content-Type the server reports) draws the picture in the TUI in 24-bit half blocks, refitted as the window resizes. Where the terminal speaks a graphics protocol — **Kitty** (kitty, Ghostty, WezTerm, Konsole), **iTerm2** inline images or **Sixel** (foot, mlterm, Windows Terminal) — `f` shows it at full resolution with the TUI suspended. Detection is by what the terminal announces; `S3DUCK_IMAGE_PROTOCOL=kitty|iterm|sixel|none` overrides it (inside tmux, where graphics need passthrough, it defaults to none). Images are fetched whole, up to 32 MiB, and anything declaring over 50 megapixels is refused before it is decoded
 69. **Colour themes** — `default`, `terminal` (the terminal's own background), `light`, `solarized-dark` and `gruvbox`, picked with `--theme`, `S3DUCK_THEME` or `~/.config/s3duck-tui/theme.json`, which can also recolour any of the named colours. A theme is a palette applied where cells reach the terminal, so every screen, dialog and inline colour follows it (see *Themes*)
-70. **Headless commands** — `ls`, `cat`, `cp` (local ⇄ S3, stdin → S3 and S3 → S3, `-r`, `-n`), `mv`, `rm`, `presign`, `stat`, `du`, `find` (with `--json`) and `sync` run against a stored profile without the TUI, for scripts and cron: same credentials (SSO and assume-role included), throttle, write options and read-only guard; `rm` on a safe-delete profile needs `--permanent`. Progress goes to stderr, data to stdout, and the exit status is 0 / 1 / 2 / 130 (ok / failed / usage / interrupted). See *Command line*
+70. **Headless commands** — `ls`, `cat`, `cp` (local ⇄ S3, stdin → S3 and S3 → S3, `-r`, `-n`), `mv`, `rm`, `presign`, `stat`, `du`, `find` (with `--json`), `sync`, `profiles` and `completion` run against a stored profile without the TUI, for scripts and cron: same credentials (SSO and assume-role included), throttle, write options and read-only guard; `rm` on a safe-delete profile needs `--permanent`. Progress goes to stderr, data to stdout, and the exit status is 0 / 1 / 2 / 130 (ok / failed / usage / interrupted). See *Command line*
 71. **Custom commands** — `~/.config/s3duck-tui/commands.json` adds your own "open with" actions: a shell command with `{uri}`, `{key}`, `{url}` (presigned), `{local}` (downloaded to a temp file first) and their plural forms, run in the terminal, in the background or with its output shown, on a key, a leader key, or from the palette (see *Custom commands*)
 72. **Two-way sync** — the sync form's *local ⇄ remote* direction remembers what both sides looked like after the last run, so it copies each change the way it went, propagates deletions when asked, and lists edits made on both sides as conflicts (leave them, newer wins, local wins or remote wins)
 73. **AccessDenied explained** — a 403 names the IAM action the call needed, the identity it ran as (`sts:GetCallerIdentity`), the resource, and the likely cause when AWS says it (SCP, resource policy, permissions boundary, session policy, VPC endpoint, KMS); expired or wrong credentials and clock skew are named too. The headless commands say the same in one line
 74. **Log preview** — `P` on an S3 server access log, ALB log, CloudFront log, CloudTrail JSON or a combined/common web server log shows it as columns with a status tally instead of raw lines; `r` still toggles raw
 75. **Saved sync jobs** — the sync form's *Save job…* stores its answers under a name in the profile; `, j` or the palette re-runs one (plan first, as always), and `s3duck-tui sync --job NAME` runs it from cron. `s3duck-tui sync SRC DST` does the same ad hoc, two-way included (see *Headless commands*)
-76. Linux (amd64/arm64/armv7/riscv64), FreeBSD and macOS / Windows builds (statically linkable)
+76. **Object access** (`, A`) — who can read an object, canned ACLs for one or many, and *Find public objects* in the palette
+77. **Object Lock** (`, l`, or `l` in the version history) — retention and legal holds, with protected versions marked in the history and announced before a purge
+78. **Lifecycle and CORS editors** (`e` in the bucket dashboard) — JSON in `$EDITOR`, checked, explained in words and shown as a diff before it is saved
+79. **Resumable uploads** — an interrupted upload of 64 MiB or more sends only what is missing the next time
+80. **Query conditions** — `size:>1G age:>90d class:GLACIER *.log` in the filter, search, marks and `find --where`
+81. **Mouse** (`--mouse`) — click, double click, wheel, and column headers that sort; off by default
+82. Linux (amd64/arm64/armv7/riscv64), FreeBSD and macOS / Windows builds (statically linkable)

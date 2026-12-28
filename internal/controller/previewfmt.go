@@ -73,6 +73,12 @@ type previewOutput struct {
 	body  string
 	label string
 	raw   string
+	// text is what is shown, decoded, and binary says it is not text. Paging
+	// carries on from here.
+	text   []byte
+	binary bool
+	// codec is what text was decoded with, "" when it is the object's bytes.
+	codec string
 }
 
 // compressionByName reports the codec a key's extension names, if any, and
@@ -108,36 +114,39 @@ func compressionByMagic(data []byte) string {
 	return ""
 }
 
+// decoder streams a compressed object's content. close releases it.
+func decoder(codec string, r io.Reader) (out io.Reader, close func(), err error) {
+	switch codec {
+	case "gzip":
+		zr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		return zr, func() { _ = zr.Close() }, nil
+	case "zstd":
+		// One goroutine and a bounded window: the defaults decode in the
+		// background on every core and accept windows of gigabytes, which is
+		// the wrong trade for a look at a file.
+		zr, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(64<<20))
+		if err != nil {
+			return nil, nil, err
+		}
+		return zr, zr.Close, nil
+	}
+	return nil, nil, fmt.Errorf("unknown codec %q", codec)
+}
+
 // decompressHead decodes as much of a compressed head as it holds. A head is
 // a truncated stream by construction, so the unexpected-EOF every decoder
 // reports at the cut is the normal outcome, not an error; only a stream that
 // yields nothing at all fails. complete reports that the stream ended cleanly
 // within the cap — the decoded bytes are then the whole content.
 func decompressHead(codec string, data []byte, max int) (out []byte, complete bool, err error) {
-	var r io.Reader
-	switch codec {
-	case "gzip":
-		zr, err := gzip.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return nil, false, err
-		}
-		defer zr.Close()
-		r = zr
-	case "zstd":
-		// One goroutine and a bounded window: the defaults decode in the
-		// background on every core and accept windows of gigabytes, which is
-		// the wrong trade for a 256 KiB look at the top of a file.
-		zr, err := zstd.NewReader(bytes.NewReader(data),
-			zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(64<<20))
-		if err != nil {
-			return nil, false, err
-		}
-		defer zr.Close()
-		r = zr
-	default:
-		return nil, false, fmt.Errorf("unknown codec %q", codec)
+	r, done, err := decoder(codec, bytes.NewReader(data))
+	if err != nil {
+		return nil, false, err
 	}
-
+	defer done()
 	out, rerr := io.ReadAll(io.LimitReader(r, int64(max)+1))
 	if len(out) > max {
 		return out[:max], false, nil
@@ -217,6 +226,14 @@ func isTarHeader(data []byte) bool {
 
 // renderPreview turns the head of an object into what the overlay shows.
 func renderPreview(in previewInput) previewOutput {
+	out := renderData(in)
+	if out.text == nil {
+		out.text = in.data
+	}
+	return out
+}
+
+func renderData(in previewInput) (out previewOutput) {
 	data, name, whole := in.data, in.key, in.whole
 	var steps []string
 
@@ -233,6 +250,7 @@ func renderPreview(in previewInput) previewOutput {
 		steps = append(steps, fmt.Sprintf("%s → %s", codec, humanize.IBytes(uint64(len(decoded)))))
 		data = decoded
 		whole = whole && complete
+		defer func() { out.text, out.codec = decoded, codec }()
 	}
 
 	label := func(what string) string {
@@ -243,6 +261,9 @@ func renderPreview(in previewInput) previewOutput {
 
 	// A tar header is full of NULs, so the binary sniff would claim every
 	// archive; anything else binary is a hexdump whatever its name says.
+	if isProbablyBinary(data) {
+		defer func() { out.binary = true }()
+	}
 	if isProbablyBinary(data) && format != formatTar {
 		return previewOutput{body: raw, label: label(rawLabel)}
 	}

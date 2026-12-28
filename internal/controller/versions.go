@@ -127,7 +127,7 @@ func (c *Controller) presentVersions(bucket *model.Object, key, shortName string
 
 	help := tview.NewTextView().SetDynamicColors(true).SetText(
 		"  [::b]Enter[::-] restore as latest   [::b]w[::-] download   [::b]D[::-] diff vs current   " +
-			"[::b]d[::-] delete permanently   [::b]Esc[::-] close")
+			"[::b]l[::-] lock   [::b]d[::-] delete permanently   [::b]Esc[::-] close")
 
 	selected := func() (model.ObjectVersion, bool) {
 		i := list.GetCurrentItem()
@@ -159,6 +159,15 @@ func (c *Controller) presentVersions(bucket *model.Object, key, shortName string
 					c.confirmDeleteVersion(bucket, key, shortName, v, lay)
 				}
 				return nil
+			case 'l':
+				if v, ok := selected(); ok {
+					if v.IsDeleteMark {
+						c.error("Object Lock", fmt.Errorf("a delete marker cannot be locked"))
+						return nil
+					}
+					c.openLock(bucket, key, v.VersionID, func() { c.annotateLocks(bucket, key, versions, list, lay) })
+				}
+				return nil
 			case 'D':
 				// "What actually changed?" is the question a version list
 				// invites and could not answer: restoring blind was the only
@@ -181,8 +190,9 @@ func (c *Controller) presentVersions(bucket *model.Object, key, shortName string
 		AddItem(list, 0, 1, true).
 		AddItem(help, 1, 0, false)
 
-	lay = c.pushModal(flex, 84, 24)
+	lay = c.pushModal(flex, 100, 24)
 	c.view.App.SetFocus(list)
+	c.annotateLocks(bucket, key, versions, list, lay)
 }
 
 // confirmRestoreVersion explains what restoring does before doing it: it copies

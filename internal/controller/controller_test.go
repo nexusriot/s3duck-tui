@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/rivo/tview"
 
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/ops"
 	"github.com/nexusriot/s3duck-tui/internal/session"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
 )
@@ -141,12 +143,12 @@ func TestDetectCategory(t *testing.T) {
 
 func TestBuildSummary(t *testing.T) {
 	objs := []s3t.Object{
-		{Key: strptr("doc.pdf"), Size: 100},
-		{Key: strptr("sub/a.zip"), Size: 200},
-		{Key: strptr("sub/b.mp4"), Size: 50},
-		{Key: strptr("sub/"), Size: 0},     // folder marker, ignored
-		{Key: nil, Size: 999},              // nil key, ignored
-		{Key: strptr("neg.bin"), Size: -5}, // negative size clamped to 0
+		{Key: strptr("doc.pdf"), Size: aws.Int64(100)},
+		{Key: strptr("sub/a.zip"), Size: aws.Int64(200)},
+		{Key: strptr("sub/b.mp4"), Size: aws.Int64(50)},
+		{Key: strptr("sub/"), Size: aws.Int64(0)},     // folder marker, ignored
+		{Key: nil, Size: aws.Int64(999)},              // nil key, ignored
+		{Key: strptr("neg.bin"), Size: aws.Int64(-5)}, // negative size clamped to 0
 	}
 
 	total, cats, groups := buildSummary(objs, "")
@@ -184,7 +186,7 @@ func TestBuildSummaryGroupCap(t *testing.T) {
 	for i := 0; i < 15; i++ {
 		objs = append(objs, s3t.Object{
 			Key:  strptr(fmt.Sprintf("g%02d/file.bin", i)),
-			Size: int64(i + 1),
+			Size: aws.Int64(int64(i + 1)),
 		})
 	}
 	_, _, groups := buildSummary(objs, "")
@@ -293,19 +295,19 @@ func TestSearchMatch(t *testing.T) {
 		{"file.txt", "", true}, // empty query matches any real key
 	}
 	for _, tc := range cases {
-		if got := searchMatch(tc.key, tc.query); got != tc.want {
-			t.Errorf("searchMatch(%q,%q) = %v, want %v", tc.key, tc.query, got, tc.want)
+		if got := matchKey(mustMatcher(tc.query), s3t.Object{Key: &tc.key}); got != tc.want {
+			t.Errorf("matchKey(%q,%q) = %v, want %v", tc.key, tc.query, got, tc.want)
 		}
 	}
 }
 
 func TestComputeHits(t *testing.T) {
 	objs := []s3t.Object{
-		{Key: strptr("docs/a.txt"), Size: 10},
-		{Key: strptr("docs/"), Size: 0}, // folder marker never matches
-		{Key: strptr("docs/notes/b.txt"), Size: 20},
-		{Key: strptr("images/c.png"), Size: 30},
-		{Key: nil, Size: 99}, // nil key skipped
+		{Key: strptr("docs/a.txt"), Size: aws.Int64(10)},
+		{Key: strptr("docs/"), Size: aws.Int64(0)}, // folder marker never matches
+		{Key: strptr("docs/notes/b.txt"), Size: aws.Int64(20)},
+		{Key: strptr("images/c.png"), Size: aws.Int64(30)},
+		{Key: nil, Size: aws.Int64(99)}, // nil key skipped
 	}
 
 	t.Run("matches by substring, excludes markers and nil", func(t *testing.T) {
@@ -321,6 +323,12 @@ func TestComputeHits(t *testing.T) {
 		}
 		if hits[1].key != "docs/notes/b.txt" || hits[1].size != 20 {
 			t.Errorf("hits[1] = %+v, want {docs/notes/b.txt 20}", hits[1])
+		}
+	})
+
+	t.Run("conditions", func(t *testing.T) {
+		if hits, _ := computeHits(objs, "size:>10 docs", 0); len(hits) != 1 || hits[0].key != "docs/notes/b.txt" {
+			t.Errorf("hits = %+v", hits)
 		}
 	})
 
@@ -586,62 +594,22 @@ func TestResetPanes(t *testing.T) {
 }
 
 func TestInvertOps(t *testing.T) {
-	bA := &model.Object{Key: strptr("A"), Ot: model.Bucket}
-	bB := &model.Object{Key: strptr("B"), Ot: model.Bucket}
-	fwd := []transferPair{
-		{srcBucket: bA, dstBucket: bB, srcKey: "a/x.txt", dstKey: "b/x.txt", isFolder: false, size: 7, sized: true},
-		{srcBucket: bA, dstBucket: bA, srcKey: "old/", dstKey: "new/", isFolder: true},
+	bA, bB := model.BucketObject("A"), model.BucketObject("B")
+	fwd := []ops.Transfer{
+		{SrcBucket: bA, DstBucket: bB, SrcKey: "a/x.txt", DstKey: "b/x.txt", Size: 7, SizeKnown: true},
+		// The move left "to/d/kept" alone, so it is not among the keys.
+		{SrcBucket: bA, DstBucket: bA, SrcKey: "from/d/", DstKey: "to/d/", IsFolder: true, Keys: []string{"to/d/one", "to/d/sub/two"}},
+	}
+	want := []ops.Transfer{
+		{SrcBucket: bB, DstBucket: bA, SrcKey: "b/x.txt", DstKey: "a/x.txt", Size: 7, SizeKnown: true},
+		{SrcBucket: bA, DstBucket: bA, SrcKey: "to/d/", DstKey: "from/d/", IsFolder: true, Keys: []string{"from/d/one", "from/d/sub/two"}},
 	}
 	inv := invertOps(fwd)
-	if len(inv) != 2 {
-		t.Fatalf("len = %d, want 2", len(inv))
+	if !reflect.DeepEqual(inv, want) {
+		t.Errorf("inverse:\n got %+v\nwant %+v", inv, want)
 	}
-	// The file's size travels into the undo, so moving it back needs no HEAD.
-	if !inv[0].sized || inv[0].size != 7 {
-		t.Errorf("inv[0] lost the size: %d %v", inv[0].size, inv[0].sized)
-	}
-	// Each inverted op swaps src/dst so applying it moves the object back.
-	if inv[0].srcBucket != bB || inv[0].dstBucket != bA || inv[0].srcKey != "b/x.txt" || inv[0].dstKey != "a/x.txt" {
-		t.Errorf("inv[0] = %+v", inv[0])
-	}
-	if inv[1].srcKey != "new/" || inv[1].dstKey != "old/" || !inv[1].isFolder {
-		t.Errorf("inv[1] = %+v", inv[1])
-	}
-	// invert twice is identity.
-	back := invertOps(inv)
-	same := func(a, b transferPair) bool {
-		return a.srcBucket == b.srcBucket && a.dstBucket == b.dstBucket &&
-			a.srcKey == b.srcKey && a.dstKey == b.dstKey && a.isFolder == b.isFolder
-	}
-	if !same(back[0], fwd[0]) || !same(back[1], fwd[1]) {
+	if back := invertOps(inv); !reflect.DeepEqual(back, fwd) {
 		t.Errorf("double invert not identity: %+v", back)
-	}
-}
-
-// TestUndoSkipLeavesKeptObjectsAlone pins the undo of a move that skipped some
-// destinations. The kept destination still holds what was there before and its
-// source never moved, so the undo must skip the source key: reversing the
-// folder wholesale copied the pre-existing destination object over the kept
-// source and then deleted it.
-func TestUndoSkipLeavesKeptObjectsAlone(t *testing.T) {
-	b := &model.Object{Key: strptr("b"), Ot: model.Bucket}
-	fwd := []transferPair{{
-		srcBucket: b, dstBucket: b,
-		srcKey: "from/d/", dstKey: "to/d/", isFolder: true,
-		// The run's whole skip set: one key under this folder, one belonging
-		// to another item of the same run.
-		skip: map[string]bool{"to/d/x.txt": true, "to/other.txt": true},
-	}}
-	inv := invertOps(fwd)
-	if got := inv[0].skip; len(got) != 1 || !got["from/d/x.txt"] {
-		t.Errorf("undo skip = %v, want exactly from/d/x.txt", got)
-	}
-
-	// A file pair carries no undo skip: a kept file is never recorded.
-	file := invertOps([]transferPair{{srcBucket: b, dstBucket: b, srcKey: "a", dstKey: "b",
-		skip: map[string]bool{"b": true}}})
-	if file[0].skip != nil {
-		t.Errorf("file undo skip = %v, want nil", file[0].skip)
 	}
 }
 
@@ -953,17 +921,20 @@ func TestFilePropertiesTextEscapesKeys(t *testing.T) {
 // entry, so u retries exactly those; one that finished clears it.
 func TestUndoRemainderKeepsWhatFailed(t *testing.T) {
 	b := model.BucketObject("b")
-	op := &undoOp{desc: "Move of 3 item(s)", items: []transferPair{
-		{srcBucket: b, dstBucket: b, srcKey: "dst/a", dstKey: "src/a"},
-		{srcBucket: b, dstBucket: b, srcKey: "dst/b", dstKey: "src/b"},
-		{srcBucket: b, dstBucket: b, srcKey: "dst/c/", dstKey: "src/c/", isFolder: true},
+	op := &undoOp{desc: "Move of 3 item(s)", items: []ops.Transfer{
+		{SrcBucket: b, DstBucket: b, SrcKey: "dst/a", DstKey: "src/a"},
+		{SrcBucket: b, DstBucket: b, SrcKey: "dst/b", DstKey: "src/b"},
+		{SrcBucket: b, DstBucket: b, SrcKey: "dst/c/", DstKey: "src/c/", IsFolder: true, Keys: []string{"src/c/1", "src/c/2"}},
 	}}
-	if rest := undoRemainder(op, map[int]bool{0: true, 1: true, 2: true}); rest != nil {
+	if rest := undoRemainder(op, op.items); rest != nil {
 		t.Fatalf("everything went back, yet %d item(s) remain", len(rest.items))
 	}
-	rest := undoRemainder(op, map[int]bool{0: true})
-	if rest == nil || len(rest.items) != 2 || rest.items[0].srcKey != "dst/b" || !rest.items[1].isFolder {
-		t.Fatalf("remainder %+v, want dst/b and the folder", rest)
+	partly := op.items[2]
+	partly.Keys = []string{"src/c/1"}
+	rest := undoRemainder(op, []ops.Transfer{op.items[0], partly})
+	if rest == nil || len(rest.items) != 2 || rest.items[0].SrcKey != "dst/b" ||
+		!reflect.DeepEqual(rest.items[1].Keys, []string{"src/c/2"}) {
+		t.Fatalf("remainder %+v, want dst/b and what is left of the folder", rest)
 	}
 	if rest.desc != "the 2 unfinished item(s) of Move of 3 item(s)" {
 		t.Errorf("desc %q", rest.desc)

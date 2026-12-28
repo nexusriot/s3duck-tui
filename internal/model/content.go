@@ -135,7 +135,7 @@ func (m *Model) GetObjectContent(ctx context.Context, bucket *Object, key string
 		return ObjectContent{}, fmt.Errorf("maxSize must be positive")
 	}
 
-	out, err := m.Client.GetObject(ctx, &s3.GetObjectInput{
+	out, err := m.transfer(ctx, *bucket.Key).GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 	})
@@ -144,8 +144,8 @@ func (m *Model) GetObjectContent(ctx context.Context, bucket *Object, key string
 	}
 	defer out.Body.Close()
 
-	if out.ContentLength > maxSize {
-		return ObjectContent{}, fmt.Errorf("object is %d bytes, over the %d-byte editing cap", out.ContentLength, maxSize)
+	if aws.ToInt64(out.ContentLength) > maxSize {
+		return ObjectContent{}, fmt.Errorf("object is %d bytes, over the %d-byte editing cap", aws.ToInt64(out.ContentLength), maxSize)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(out.Body, maxSize+1))
@@ -158,8 +158,8 @@ func (m *Model) GetObjectContent(ctx context.Context, bucket *Object, key string
 
 	content := attrsFromGet(out)
 	content.Data = data
-	if out.TagCount > 0 {
-		tagging, err := getObjectTagging(ctx, m.Client, *bucket.Key, key, "")
+	if aws.ToInt32(out.TagCount) > 0 {
+		tagging, err := getObjectTagging(ctx, m.api(ctx, *bucket.Key), *bucket.Key, key, "")
 		if err != nil {
 			return ObjectContent{}, fmt.Errorf("reading tags of %s: %w", key, err)
 		}
@@ -178,36 +178,8 @@ func (m *Model) GetObjectContent(ctx context.Context, bucket *Object, key string
 // independently of what was asked for — the same belt-and-braces the editor's
 // loader uses.
 func (m *Model) GetObjectHead(ctx context.Context, bucket *Object, key string, n int64) (data []byte, contentType string, err error) {
-	if bucket == nil || bucket.Key == nil {
-		return nil, "", fmt.Errorf("bucket is nil")
-	}
-	if key == "" {
-		return nil, "", fmt.Errorf("key is empty")
-	}
-	if n <= 0 {
-		return nil, "", fmt.Errorf("n must be positive")
-	}
-	out, err := m.Client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(*bucket.Key),
-		Key:    aws.String(key),
-		Range:  aws.String(fmt.Sprintf("bytes=0-%d", n-1)),
-	})
-	if err != nil {
-		// A zero-byte object has no satisfiable range at all, so S3 answers
-		// this with 416 InvalidRange. An empty object previews as empty; it
-		// is not an error to report to the user.
-		if isInvalidRange(err) {
-			return nil, "", nil
-		}
-		return nil, "", err
-	}
-	defer out.Body.Close()
-
-	data, err = io.ReadAll(io.LimitReader(out.Body, n))
-	if err != nil {
-		return nil, "", err
-	}
-	return data, aws.ToString(out.ContentType), nil
+	r, err := m.ReadRange(ctx, bucket, key, 0, n, "")
+	return r.Data, r.ContentType, err
 }
 
 // ObjectStat is what a GET reports about the body it is about to stream.
@@ -235,7 +207,7 @@ func (m *Model) OpenObject(ctx context.Context, bucket *Object, key string) (io.
 	if key == "" {
 		return nil, ObjectStat{}, fmt.Errorf("key is empty")
 	}
-	out, err := m.Client.GetObject(ctx, &s3.GetObjectInput{
+	out, err := m.transfer(ctx, *bucket.Key).GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 	})
@@ -244,18 +216,18 @@ func (m *Model) OpenObject(ctx context.Context, bucket *Object, key string) (io.
 	}
 	rb := &resumingBody{
 		ctx: ctx, m: m, bucket: *bucket.Key, key: key,
-		etag: aws.ToString(out.ETag), size: out.ContentLength,
+		etag: aws.ToString(out.ETag), size: aws.ToInt64(out.ContentLength),
 		cur: out.Body,
 	}
 	body := &progressReader{
 		r:       rb,
-		total:   out.ContentLength,
+		total:   aws.ToInt64(out.ContentLength),
 		update:  func(int64, int64) {},
 		limiter: m.Limiter,
 		ctx:     ctx,
 	}
 	return throttledBody{Reader: body, Closer: rb},
-		ObjectStat{Size: out.ContentLength, LastModified: out.LastModified}, nil
+		ObjectStat{Size: aws.ToInt64(out.ContentLength), LastModified: out.LastModified}, nil
 }
 
 // openResumeMax is how many times one OpenObject body is picked up again
@@ -306,7 +278,7 @@ func (b *resumingBody) Read(p []byte) (int, error) {
 		case <-b.ctx.Done():
 			return 0, err
 		}
-		out, gerr := b.m.Client.GetObject(b.ctx, &s3.GetObjectInput{
+		out, gerr := b.m.transfer(b.ctx, b.bucket).GetObject(b.ctx, &s3.GetObjectInput{
 			Bucket:  aws.String(b.bucket),
 			Key:     aws.String(b.key),
 			Range:   aws.String(fmt.Sprintf("bytes=%d-", b.off)),
@@ -355,13 +327,13 @@ func (m *Model) GetVersionContent(ctx context.Context, bucket *Object, key, vers
 	if versionID != "" {
 		in.VersionId = aws.String(versionID)
 	}
-	out, err := m.Client.GetObject(ctx, in)
+	out, err := m.transfer(ctx, *bucket.Key).GetObject(ctx, in)
 	if err != nil {
 		return nil, err
 	}
 	defer out.Body.Close()
-	if out.ContentLength > maxSize {
-		return nil, fmt.Errorf("version is %d bytes, over the %d-byte cap", out.ContentLength, maxSize)
+	if aws.ToInt64(out.ContentLength) > maxSize {
+		return nil, fmt.Errorf("version is %d bytes, over the %d-byte cap", aws.ToInt64(out.ContentLength), maxSize)
 	}
 	data, err := io.ReadAll(io.LimitReader(out.Body, maxSize+1))
 	if err != nil {
@@ -380,7 +352,7 @@ func (m *Model) CurrentETag(ctx context.Context, bucket *Object, key string) (st
 	if bucket == nil || bucket.Key == nil {
 		return "", fmt.Errorf("bucket is nil")
 	}
-	out, err := m.Client.HeadObject(ctx, &s3.HeadObjectInput{
+	out, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 	})
@@ -394,6 +366,10 @@ func (m *Model) CurrentETag(ctx context.Context, bucket *Object, key string) (st
 // attributes (Content-Type and friends, storage class, metadata, tags) along.
 // attrs.Data and attrs.ETag are ignored — data is the body being written.
 func (m *Model) PutBytes(ctx context.Context, bucket *Object, key string, data []byte, attrs ObjectContent) error {
+	return m.putBytes(ctx, bucket, key, data, attrs, nil)
+}
+
+func (m *Model) putBytes(ctx context.Context, bucket *Object, key string, data []byte, attrs ObjectContent, ifNoneMatch *string) error {
 	if bucket == nil || bucket.Key == nil {
 		return fmt.Errorf("bucket is nil")
 	}
@@ -405,13 +381,15 @@ func (m *Model) PutBytes(ctx context.Context, bucket *Object, key string, data [
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
 		Body:   bytes.NewReader(data),
+
+		IfNoneMatch: ifNoneMatch,
 	}
 	applyAttrs(in, attrs, true)
 	// applyAttrs already carried the object's own Content-Type across, so
 	// applyPut only fills one in when the object never had one, and always
 	// applies the profile's encryption/checksum choice.
 	m.writeOpts().applyPutForKey(in, key)
-	_, err := m.Client.PutObject(ctx, in)
+	_, err := m.transfer(ctx, *bucket.Key).PutObject(ctx, in)
 	return err
 }
 
@@ -434,7 +412,7 @@ func CrossCopy(ctx context.Context, src *Model, srcBucket *Object, srcKey string
 		return fmt.Errorf("bad keys: %q → %q", srcKey, dstKey)
 	}
 
-	out, err := src.Client.GetObject(ctx, &s3.GetObjectInput{
+	out, err := src.transfer(ctx, *srcBucket.Key).GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(*srcBucket.Key),
 		Key:    aws.String(srcKey),
 	})
@@ -444,8 +422,8 @@ func CrossCopy(ctx context.Context, src *Model, srcBucket *Object, srcKey string
 	defer out.Body.Close()
 
 	attrs := attrsFromGet(out)
-	if out.TagCount > 0 {
-		tagging, err := getObjectTagging(ctx, src.Client, *srcBucket.Key, srcKey, "")
+	if aws.ToInt32(out.TagCount) > 0 {
+		tagging, err := getObjectTagging(ctx, src.api(ctx, *srcBucket.Key), *srcBucket.Key, srcKey, "")
 		if err != nil {
 			return fmt.Errorf("reading tags of %s: %w", srcKey, err)
 		}
@@ -459,7 +437,7 @@ func CrossCopy(ctx context.Context, src *Model, srcBucket *Object, srcKey string
 	}
 	reader := &progressReader{
 		r:       out.Body,
-		total:   out.ContentLength,
+		total:   aws.ToInt64(out.ContentLength),
 		update:  update,
 		limiter: src.Limiter,
 		ctx:     ctx,
@@ -476,7 +454,8 @@ func CrossCopy(ctx context.Context, src *Model, srcBucket *Object, srcKey string
 	// along in attrs, so the derivation here only fills a gap.
 	dst.writeOpts().applyPutForKey(in, dstKey)
 
-	if err := uploadObject(ctx, dst.Client, newUploader(dst.Client, out.ContentLength), in); err != nil {
+	client := dst.transfer(ctx, *dstBucket.Key)
+	if err := uploadObject(ctx, client, newUploader(client, aws.ToInt64(out.ContentLength)), in, aws.ToInt64(out.ContentLength)); err != nil {
 		return fmt.Errorf("writing %s: %w", dstKey, err)
 	}
 	return nil

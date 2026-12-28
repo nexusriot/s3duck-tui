@@ -86,6 +86,19 @@ var operationActions = map[string][]string{
 	"GetPublicAccessBlock":               {"s3:GetBucketPublicAccessBlock"},
 	"GetObjectLockConfiguration":         {"s3:GetBucketObjectLockConfiguration"},
 	"GetBucketNotificationConfiguration": {"s3:GetBucketNotification"},
+	"GetBucketPolicyStatus":              {"s3:GetBucketPolicyStatus"},
+	"GetBucketOwnershipControls":         {"s3:GetBucketOwnershipControls"},
+	"GetObjectAcl":                       {"s3:GetObjectAcl"},
+	"PutObjectAcl":                       {"s3:PutObjectAcl"},
+	"GetObjectRetention":                 {"s3:GetObjectRetention"},
+	"PutObjectRetention":                 {"s3:PutObjectRetention"},
+	"GetObjectLegalHold":                 {"s3:GetObjectLegalHold"},
+	"PutObjectLegalHold":                 {"s3:PutObjectLegalHold"},
+	"PutBucketLifecycleConfiguration":    {"s3:PutLifecycleConfiguration"},
+	"DeleteBucketLifecycle":              {"s3:PutLifecycleConfiguration"},
+	"PutBucketCors":                      {"s3:PutBucketCORS"},
+	"DeleteBucketCors":                   {"s3:PutBucketCORS"},
+	"ListParts":                          {"s3:ListMultipartUploadParts"},
 }
 
 // authCodes are the error codes this explains.
@@ -119,6 +132,11 @@ func ExplainAuth(err error) *AuthProblem {
 	}
 	text := err.Error()
 	switch {
+	case isLockDenial(p.Code, msg):
+		p.Code = "ObjectLocked"
+		p.Cause = "the version is protected by Object Lock"
+		p.Hints = p.hints(msg)
+		return p
 	case authCodes[p.Code]:
 	case p.Code == "" && isForbidden(err):
 		// A HEAD carries no body, so its 403 arrives without a code.
@@ -139,6 +157,18 @@ func ExplainAuth(err error) *AuthProblem {
 	}
 	p.Hints = p.hints(msg)
 	return p
+}
+
+// isLockDenial reports a refusal that comes from Object Lock: AWS answers
+// AccessDenied "… because object protected by object lock", MinIO an
+// InvalidRequest about WORM protection. Neither is about permissions.
+func isLockDenial(code, msg string) bool {
+	msg = strings.ToLower(msg)
+	switch code {
+	case "AccessDenied", "InvalidRequest", "ObjectLocked":
+		return strings.Contains(msg, "protected by object lock") || strings.Contains(msg, "worm protected")
+	}
+	return false
 }
 
 func isForbidden(err error) bool {
@@ -162,6 +192,11 @@ func (p *AuthProblem) hints(msg string) []string {
 	add := func(s string) { h = append(h, s) }
 
 	switch p.Code {
+	case "ObjectLocked":
+		return []string{
+			"the version's retention date and legal hold (the version history shows them, and l there changes them)",
+			"COMPLIANCE retention cannot be lifted by anyone before its date; GOVERNANCE can, by a caller with s3:BypassGovernanceRetention",
+		}
 	case "InvalidAccessKeyId":
 		return []string{
 			"the access key does not exist on this endpoint: deleted, mistyped, or issued for another endpoint or partition",
@@ -271,7 +306,7 @@ type identityResult struct {
 // can say who the caller is. Other S3 implementations rarely offer
 // GetCallerIdentity.
 func (m *Model) IsAWSEndpoint() bool {
-	return m.Cf.Url == "" || strings.Contains(m.Cf.Url, "amazonaws.com")
+	return IsAWSEndpoint(m.Cf.Url)
 }
 
 // CallerIdentity returns the ARN the profile's requests are signed as, asking
@@ -289,14 +324,6 @@ func (m *Model) CallerIdentity(ctx context.Context) (string, error) {
 		return r.arn, r.err
 	}
 	cfg := m.Config.Copy()
-	// The profile's endpoint resolver points every service at the S3 URL;
-	// STS has its own.
-	cfg.EndpointResolverWithOptions = nil
-	//lint:ignore SA1019 cleared so the deprecated resolver cannot apply either
-	cfg.EndpointResolver = nil
-	if cfg.Region == "" {
-		cfg.Region = "us-east-1"
-	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})

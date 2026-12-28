@@ -17,7 +17,7 @@ import (
 func versionedBucket(t *testing.T, m *model.Model, base string) *model.Object {
 	t.Helper()
 	name := base + "-" + uniqueSuffix()
-	if err := m.CreateBucket(&name, false); err != nil {
+	if err := m.CreateBucket(&name, "", false); err != nil {
 		t.Fatalf("create %s: %v", name, err)
 	}
 	b := model.BucketObject(name)
@@ -107,7 +107,7 @@ func TestIntegrationDeleteVersionedBucket(t *testing.T) {
 	m := testModel(t)
 	ctx := context.Background()
 	name := "s3duck-it-delver-" + uniqueSuffix()
-	if err := m.CreateBucket(&name, false); err != nil {
+	if err := m.CreateBucket(&name, "", false); err != nil {
 		t.Fatal(err)
 	}
 	b := model.BucketObject(name)

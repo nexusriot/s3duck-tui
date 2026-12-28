@@ -15,12 +15,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nexusriot/s3duck-tui/internal/cli"
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
+	"github.com/nexusriot/s3duck-tui/internal/match"
 	"github.com/nexusriot/s3duck-tui/internal/model"
 	"github.com/nexusriot/s3duck-tui/internal/profile"
 	"github.com/nexusriot/s3duck-tui/internal/syncer"
@@ -35,12 +37,7 @@ var Commands = cli.Subcommands
 // the first argument; a location argument for the TUI is an s3:// URI, so the
 // two cannot be confused.
 func IsCommand(word string) bool {
-	for _, c := range Commands {
-		if c == word {
-			return true
-		}
-	}
-	return false
+	return word == completeCommand || slices.Contains(Commands, word)
 }
 
 // Env is what a command reads and writes; tests substitute their own.
@@ -87,12 +84,15 @@ type opts struct {
 	// depth is how many folder levels du breaks the total down by.
 	depth int
 	// find's predicates; zero values do not filter.
-	name         string
-	larger       int64
-	smaller      int64
-	newer, older time.Time
-	hasLarger    bool
-	hasSmaller   bool
+	name  string
+	where match.Query
+	// cat's flags: the last tail lines (or bytes, with tailBytes), nil for
+	// the whole object, and whether to go on as it grows.
+	tail      *int64
+	tailBytes bool
+	follow    bool
+	interval  time.Duration
+	preds     []match.Predicate
 	// sync's flags.
 	job       string
 	jobs      bool
@@ -110,19 +110,25 @@ type opts struct {
 type flagSpec struct {
 	recursive, noClobber, put, qr, expires, permanent bool
 	json, human, depth, find, sync                    bool
+	// local commands connect to nothing, so there is no profile to choose.
+	local bool
+	tail  bool
 }
 
 var specs = map[string]flagSpec{
-	"ls":      {recursive: true, json: true},
-	"cat":     {},
-	"cp":      {recursive: true, noClobber: true},
-	"mv":      {recursive: true, noClobber: true},
-	"rm":      {recursive: true, permanent: true},
-	"presign": {put: true, qr: true, expires: true},
-	"stat":    {json: true},
-	"du":      {json: true, human: true, depth: true},
-	"find":    {json: true, find: true},
-	"sync":    {permanent: true, sync: true},
+	"ls":            {recursive: true, json: true},
+	"cat":           {tail: true},
+	"cp":            {recursive: true, noClobber: true},
+	"mv":            {recursive: true, noClobber: true},
+	"rm":            {recursive: true, permanent: true},
+	"presign":       {put: true, qr: true, expires: true},
+	"stat":          {json: true},
+	"du":            {json: true, human: true, depth: true},
+	"find":          {json: true, find: true},
+	"sync":          {permanent: true, sync: true},
+	"profiles":      {json: true, local: true},
+	"completion":    {local: true},
+	completeCommand: {},
 }
 
 type usageErr struct{ msg string }
@@ -153,7 +159,7 @@ func parseExpiry(s string) (time.Duration, error) {
 // operands, as for the TUI's own flags; "--" ends them.
 func parse(cmd string, args []string) (opts, error) {
 	spec := specs[cmd]
-	o := opts{expires: time.Hour, depth: 1}
+	o := opts{expires: time.Hour, depth: 1, interval: 2 * time.Second}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -188,6 +194,9 @@ func parse(cmd string, args []string) (opts, error) {
 		var err error
 		switch name {
 		case "p", "profile":
+			if spec.local {
+				return o, usagef("%s does not take %s", cmd, a)
+			}
 			o.profile, err = takeValue()
 		case "c", "config":
 			o.config, err = takeValue()
@@ -216,6 +225,16 @@ func parse(cmd string, args []string) (opts, error) {
 					err = usageErr{err.Error()}
 				}
 			}
+		case "tail", "interval":
+			if !spec.tail {
+				return o, usagef("%s does not take %s", cmd, a)
+			}
+			var v string
+			if v, err = takeValue(); err == nil {
+				err = o.setTail(name, v)
+			}
+		case "f", "follow":
+			err = flag(spec.tail, &o.follow)
 		case "json":
 			err = flag(spec.json, &o.json)
 		case "H", "human":
@@ -230,7 +249,7 @@ func parse(cmd string, args []string) (opts, error) {
 					err = usagef("--depth %q: want a whole number, 0 or more", v)
 				}
 			}
-		case "name", "larger", "smaller", "newer", "older":
+		case "name", "where", "larger", "smaller", "newer", "older":
 			if !spec.find {
 				return o, usagef("%s does not take %s", cmd, a)
 			}
@@ -276,6 +295,12 @@ func parse(cmd string, args []string) (opts, error) {
 // Run executes one subcommand and returns the exit status.
 func Run(prog, cmd string, args []string, env Env) int {
 	o, err := parse(cmd, args)
+	if cmd == completeCommand {
+		if err == nil {
+			complete(o, env)
+		}
+		return exitOK // whatever happened, the shell's line stays clean
+	}
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "%s %s: %v\n\n%s", prog, cmd, err, CommandUsage(prog, cmd))
 		return exitUsage
@@ -332,6 +357,23 @@ type runner struct {
 }
 
 func (r *runner) run(ctx context.Context) error {
+	switch r.cmd {
+	case "completion":
+		if len(r.o.args) != 1 {
+			return usagef("completion takes the shell: bash, zsh or fish")
+		}
+		return completionScript(r.env.Stdout, r.o.args[0])
+	case "profiles":
+		if len(r.o.args) != 0 {
+			return usagef("profiles takes no arguments")
+		}
+		params, err := r.config()
+		if err != nil {
+			return err
+		}
+		r.profiles(params.Config)
+		return nil
+	}
 	if err := r.connect(); err != nil {
 		return err
 	}
@@ -360,18 +402,35 @@ func (r *runner) run(ctx context.Context) error {
 	return usagef("unknown command %q", r.cmd)
 }
 
-// connect loads the profile file and builds the client.
-func (r *runner) connect() error {
+// config loads the profile file.
+func (r *runner) config() (*cfg.Params, error) {
 	if r.o.config != "" {
 		// A missing default config is created on first run; a missing
 		// --config is almost always a typo.
 		if _, err := os.Stat(r.o.config); err != nil {
-			return usagef("--config: %v", err)
+			return nil, usagef("--config: %v", err)
 		}
 	}
 	params := cfg.NewParams(r.o.config)
 	if params.LoadErr != nil {
-		return params.LoadErr
+		return nil, params.LoadErr
+	}
+	return params, nil
+}
+
+// open builds a profile's client.
+func (r *runner) open(prof *cfg.Config) (*model.Model, error) {
+	if r.env.Open != nil {
+		return r.env.Open(prof)
+	}
+	return profile.Open(prof)
+}
+
+// connect loads the profile file and builds the client.
+func (r *runner) connect() error {
+	params, err := r.config()
+	if err != nil {
+		return err
 	}
 	r.home = params.HomeDir
 	prof, err := profile.Resolve(params.Config, r.o.profile, true)
@@ -379,11 +438,7 @@ func (r *runner) connect() error {
 		return usageErr{err.Error()}
 	}
 	r.prof = prof
-	open := r.env.Open
-	if open == nil {
-		open = profile.Open
-	}
-	mdl, err := open(prof)
+	mdl, err := r.open(prof)
 	if err != nil {
 		return fmt.Errorf("profile %q: %w", prof.Name, err)
 	}
@@ -448,7 +503,8 @@ func asFolder(prefix string) string {
 func Usage(prog string) string {
 	return fmt.Sprintf(`Commands (run without the TUI; the command comes first):
   %[1]s ls [-r] [s3://bucket[/prefix]]     list buckets, a folder, or (-r) every key
-  %[1]s cat s3://bucket/key                write an object to stdout
+  %[1]s cat [--tail N] [-f] s3://bucket/key
+                                           write an object to stdout
   %[1]s cp [-r] [-n] SRC DST               copy: local → s3, s3 → local, s3 → s3
   %[1]s mv [-r] [-n] SRC DST               move between s3:// locations (server-side)
   %[1]s rm [-r] s3://bucket/key            delete an object (or, -r, a folder)
@@ -458,10 +514,13 @@ func Usage(prog string) string {
   %[1]s du [-H] [--depth N] s3://bucket[/prefix]
                                            total size and objects, by folder
   %[1]s find s3://bucket[/prefix] [--name P] [--larger S] [--smaller S]
-          [--newer T] [--older T]          keys matching every predicate given
+          [--newer T] [--older T] [--where Q]
+                                           keys matching every predicate given
   %[1]s sync [--delete] [--two-way] [--dry-run] SRC DST
                                            make DST match SRC (a directory or s3://)
   %[1]s sync --job NAME | --jobs         run (or list) the sync jobs saved in the TUI
+  %[1]s profiles [--json]                  the configured profiles (no keys)
+  %[1]s completion bash|zsh|fish           a shell completion script
   Each takes -p/--profile, -c/--config and -q/--quiet; ls, stat, du and find
   take --json. '%[1]s CMD --help' says more.
 `, prog)
@@ -476,6 +535,32 @@ func CommandUsage(prog, cmd string) string {
   -h, --help           print this help
 `
 	switch cmd {
+	case "profiles":
+		return fmt.Sprintf(`Usage: %s profiles [flags]
+
+Lists the configured profiles: name, endpoint and flags (read-only,
+anonymous), tab-separated. Keys are never printed.
+
+      --json           one JSON object per line
+  -c, --config FILE    use FILE instead of ~/.config/s3duck-tui/config.json
+  -q, --quiet          no progress lines on stderr
+  -h, --help           print this help
+`, prog)
+	case "completion":
+		return fmt.Sprintf(`Usage: %[1]s completion bash|zsh|fish
+
+Prints a completion script: commands, flags, profile names and s3://
+locations. The packages install it; otherwise load it from the shell's
+startup file:
+
+  bash   source <(%[1]s completion bash)
+  zsh    source <(%[1]s completion zsh)
+  fish   %[1]s completion fish | source
+
+  -c, --config FILE    use FILE instead of ~/.config/s3duck-tui/config.json
+  -q, --quiet          no progress lines on stderr
+  -h, --help           print this help
+`, prog)
 	case "ls":
 		return fmt.Sprintf(`Usage: %s ls [flags] [s3://bucket[/prefix]]
 
@@ -490,6 +575,14 @@ lists just that object.
 		return fmt.Sprintf(`Usage: %s cat [flags] s3://bucket/key
 
 Writes the object's bytes to stdout.
+
+      --tail N         only the last N lines, or with a unit (64k, 1M) the
+                       last N bytes; reads no more of the object than that
+  -f, --follow         keep running and print what is added to the object;
+                       S3 objects are replaced rather than appended to, so if
+                       a new version does not continue the old one, its end is
+                       printed after a note on stderr. Ctrl+C stops
+      --interval DUR   how often to look while following (default 2s)
 %s`, prog, common)
 	case "cp":
 		return fmt.Sprintf(`Usage: %s cp [flags] SRC DST
@@ -559,6 +652,8 @@ Lists every key under the prefix that matches all the predicates given, as
 
       --name PATTERN   the key, or its base name, matches: text (substring),
                        a glob (*.log) or re:regex — the browser's filter syntax
+      --where QUERY    the browser's whole filter syntax, conditions included:
+                       'size:>1G age:>90d class:STANDARD *.log'
       --larger SIZE    bigger than SIZE (bytes, or 10k, 100M, 2G, 1.5GiB)
       --smaller SIZE   smaller than SIZE
       --newer WHEN     modified after WHEN: a date (2025-01-31), a time

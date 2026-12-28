@@ -75,7 +75,11 @@ type Job struct {
 	doneCount int
 	failed    int
 	bg        bool
+	note      string
 }
+
+// SetNote adds what the panel says about the finished job beyond its status.
+func (j *Job) SetNote(s string) { j.mu.Lock(); j.note = s; j.mu.Unlock() }
 
 // Kind is the job's category ("download", "upload", "sync", "xcopy").
 func (j *Job) Kind() string { return j.kind }
@@ -114,13 +118,15 @@ type View struct {
 	Start                    time.Time
 	// Bg is whether the job was sent to the background.
 	Bg bool
+	// Note is what there is to say beyond the status.
+	Note string
 }
 
 // View snapshots the job under its lock.
 func (j *Job) View() View {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return View{j.id, j.kind, j.desc, j.status, j.total, j.done, j.count, j.doneCount, j.failed, j.start, j.bg}
+	return View{j.id, j.kind, j.desc, j.status, j.total, j.done, j.count, j.doneCount, j.failed, j.start, j.bg, j.note}
 }
 
 // Queue is the list of transfers plus the header notice and the concurrency

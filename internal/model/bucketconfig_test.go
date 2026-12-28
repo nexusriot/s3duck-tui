@@ -70,7 +70,7 @@ func TestSummarizeVersioningAndEncryption(t *testing.T) {
 	}
 	e := summarizeEncryption(&s3t.ServerSideEncryptionConfiguration{Rules: []s3t.ServerSideEncryptionRule{{
 		ApplyServerSideEncryptionByDefault: &s3t.ServerSideEncryptionByDefault{SSEAlgorithm: s3t.ServerSideEncryptionAwsKms, KMSMasterKeyID: aws.String("k1")},
-		BucketKeyEnabled:                   true,
+		BucketKeyEnabled:                   aws.Bool(true),
 	}}})
 	if e.Value != "aws:kms, key k1, bucket key on" {
 		t.Errorf("kms: %+v", e)
@@ -78,11 +78,11 @@ func TestSummarizeVersioningAndEncryption(t *testing.T) {
 }
 
 func TestSummarizePublicAccessBlock(t *testing.T) {
-	all := summarizePublicAccessBlock(&s3t.PublicAccessBlockConfiguration{BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true})
+	all := summarizePublicAccessBlock(&s3t.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(true), IgnorePublicAcls: aws.Bool(true), BlockPublicPolicy: aws.Bool(true), RestrictPublicBuckets: aws.Bool(true)})
 	if all.Value != "all public access blocked" || len(all.Detail) != 0 {
 		t.Errorf("all on: %+v", all)
 	}
-	some := summarizePublicAccessBlock(&s3t.PublicAccessBlockConfiguration{BlockPublicAcls: true})
+	some := summarizePublicAccessBlock(&s3t.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(true)})
 	if some.Value != "1 of 4 blocks on" || len(some.Detail) != 4 || !strings.Contains(strings.Join(some.Detail, " "), "BlockPublicPolicy: off") {
 		t.Errorf("partial: %+v", some)
 	}
@@ -107,14 +107,14 @@ func TestSummarizeLifecycle(t *testing.T) {
 		{
 			ID:          aws.String("logs"),
 			Status:      s3t.ExpirationStatusEnabled,
-			Filter:      &s3t.LifecycleRuleFilterMemberPrefix{Value: "logs/"},
-			Transitions: []s3t.Transition{{Days: 30, StorageClass: s3t.TransitionStorageClassGlacier}},
-			Expiration:  &s3t.LifecycleExpiration{Days: 365},
+			Filter:      &s3t.LifecycleRuleFilter{Prefix: aws.String("logs/")},
+			Transitions: []s3t.Transition{{Days: aws.Int32(30), StorageClass: s3t.TransitionStorageClassGlacier}},
+			Expiration:  &s3t.LifecycleExpiration{Days: aws.Int32(365)},
 		},
 		{
 			Status:                         s3t.ExpirationStatusDisabled,
-			Filter:                         &s3t.LifecycleRuleFilterMemberAnd{Value: s3t.LifecycleRuleAndOperator{Prefix: aws.String("tmp/"), Tags: []s3t.Tag{{Key: aws.String("k"), Value: aws.String("v")}}}},
-			AbortIncompleteMultipartUpload: &s3t.AbortIncompleteMultipartUpload{DaysAfterInitiation: 7},
+			Filter:                         &s3t.LifecycleRuleFilter{And: &s3t.LifecycleRuleAndOperator{Prefix: aws.String("tmp/"), Tags: []s3t.Tag{{Key: aws.String("k"), Value: aws.String("v")}}}},
+			AbortIncompleteMultipartUpload: &s3t.AbortIncompleteMultipartUpload{DaysAfterInitiation: aws.Int32(7)},
 		},
 	}
 	got := summarizeLifecycle(rules)
@@ -133,7 +133,7 @@ func TestSummarizeLifecycle(t *testing.T) {
 }
 
 func TestSummarizeCORSWebsiteReplicationNotificationsLogging(t *testing.T) {
-	cors := summarizeCORS([]s3t.CORSRule{{AllowedMethods: []string{"GET", "PUT"}, AllowedOrigins: []string{"https://a.example"}, MaxAgeSeconds: 600}})
+	cors := summarizeCORS([]s3t.CORSRule{{AllowedMethods: []string{"GET", "PUT"}, AllowedOrigins: []string{"https://a.example"}, MaxAgeSeconds: aws.Int32(600)}})
 	if cors.Detail[0] != "GET, PUT from https://a.example (max age 600s)" {
 		t.Errorf("cors: %+v", cors)
 	}
@@ -149,7 +149,7 @@ func TestSummarizeCORSWebsiteReplicationNotificationsLogging(t *testing.T) {
 
 	rep := summarizeReplication(&s3t.ReplicationConfiguration{Role: aws.String("arn:role"), Rules: []s3t.ReplicationRule{{
 		ID: aws.String("r1"), Status: s3t.ReplicationRuleStatusEnabled,
-		Filter:      &s3t.ReplicationRuleFilterMemberPrefix{Value: "img/"},
+		Filter:      &s3t.ReplicationRuleFilter{Prefix: aws.String("img/")},
 		Destination: &s3t.Destination{Bucket: aws.String("arn:aws:s3:::dst"), StorageClass: s3t.StorageClassStandardIa},
 	}}})
 	if rep.Value != "1 rule(s), role arn:role" || rep.Detail[0] != "✓ r1 — prefix img/ → arn:aws:s3:::dst as STANDARD_IA" {

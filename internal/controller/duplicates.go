@@ -85,10 +85,10 @@ func findDuplicates(objs []s3t.Object) []dupGroup {
 		if etag == "" {
 			continue
 		}
-		k := sig{etag: etag, size: o.Size}
+		k := sig{etag: etag, size: aws.ToInt64(o.Size)}
 		bySig[k] = append(bySig[k], dupMember{
 			Key:          *o.Key,
-			Size:         o.Size,
+			Size:         aws.ToInt64(o.Size),
 			LastModified: o.LastModified,
 		})
 	}

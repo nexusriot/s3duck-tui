@@ -8,6 +8,7 @@
 # or package named after the app elsewhere in the tree is still tracked.
 build/
 dist/
+/SHA256SUMS
 /s3duck-tui
 /s3duck-tui.exe
 

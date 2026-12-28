@@ -9,6 +9,9 @@
 
 Unicode true
 SetCompressor /SOLID lzma
+; Leave file times out of the installer: they are the build machine's, and would
+; make every build of the same tree a different file.
+SetDateSave off
 
 !include "MUI2.nsh"
 !include "x64.nsh"

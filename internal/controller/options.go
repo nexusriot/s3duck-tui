@@ -65,6 +65,12 @@ func (c *Controller) EditProfileOptions() {
 		c.success("Options saved")
 	})
 	form.AddButton("Cancel", func() { lay.Close() })
+	// Saves separately, and replaces this form: anything typed here and not
+	// saved is dropped, as with Cancel.
+	form.AddButton("Connection…", func() {
+		lay.Close()
+		c.editConnection(idx)
+	})
 
 	form.SetInputCapture(escapeCloses(&lay))
 	lay = c.pushModalClamped(form, 76, widgets.ProfileOptionsHeight)

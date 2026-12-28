@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -75,6 +76,9 @@ func (u *Upload) Run(ctx context.Context, rep Reporter) Result {
 				})
 			})
 
+		if errors.Is(err, model.ErrUploadKept) {
+			led.pause("paused — resumes on next upload")
+		}
 		switch {
 		case ctx.Err() != nil:
 			led.cancel()

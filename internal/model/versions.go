@@ -68,7 +68,7 @@ func (m *Model) ListVersions(ctx context.Context, bucket *Object, key string) ([
 	var keyMarker, versionMarker *string
 
 	for {
-		page, err := m.Client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		page, err := m.api(ctx, *bucket.Key).ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 			Bucket:          aws.String(*bucket.Key),
 			Prefix:          aws.String(key),
 			KeyMarker:       keyMarker,
@@ -86,10 +86,10 @@ func (m *Model) ListVersions(ctx context.Context, bucket *Object, key string) ([
 			}
 			out = append(out, ObjectVersion{
 				VersionID:    aws.ToString(v.VersionId),
-				Size:         v.Size,
+				Size:         aws.ToInt64(v.Size),
 				LastModified: v.LastModified,
 				ETag:         strings.Trim(aws.ToString(v.ETag), `"`),
-				IsLatest:     v.IsLatest,
+				IsLatest:     aws.ToBool(v.IsLatest),
 				StorageClass: string(v.StorageClass),
 			})
 		}
@@ -100,12 +100,12 @@ func (m *Model) ListVersions(ctx context.Context, bucket *Object, key string) ([
 			out = append(out, ObjectVersion{
 				VersionID:    aws.ToString(d.VersionId),
 				LastModified: d.LastModified,
-				IsLatest:     d.IsLatest,
+				IsLatest:     aws.ToBool(d.IsLatest),
 				IsDeleteMark: true,
 			})
 		}
 
-		if !page.IsTruncated {
+		if !aws.ToBool(page.IsTruncated) {
 			break
 		}
 		// Versions come back ordered by key, and the prefix also matches
@@ -181,7 +181,7 @@ func (m *Model) DeleteVersion(ctx context.Context, bucket *Object, key, versionI
 		return fmt.Errorf("key and version id are required")
 	}
 
-	_, err := m.Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	_, err := m.api(ctx, *bucket.Key).DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket:    aws.String(*bucket.Key),
 		Key:       aws.String(key),
 		VersionId: aws.String(versionID),
@@ -211,7 +211,7 @@ func (m *Model) DownloadVersion(ctx context.Context, bucket *Object, key, versio
 	}
 	defer fp.Close()
 
-	n, err := m.Downloader.Download(ctx, fp, &s3.GetObjectInput{
+	n, err := m.downloader(ctx, *bucket.Key).Download(ctx, fp, &s3.GetObjectInput{
 		Bucket:    aws.String(*bucket.Key),
 		Key:       aws.String(key),
 		VersionId: aws.String(versionID),

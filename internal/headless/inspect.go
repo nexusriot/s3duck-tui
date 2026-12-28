@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,13 +47,21 @@ func (r *runner) emit(rec any, format string, a ...any) {
 	fmt.Fprintf(r.env.Stdout, format, r.safeArgs(a)...)
 }
 
+// sizeOf is a listed object's size; a listing that omits one reads as 0.
+func sizeOf(o s3t.Object) int64 {
+	if o.Size == nil {
+		return 0
+	}
+	return *o.Size
+}
+
 // emitObject is emit for one listed object, the shape `ls -r` and find share.
 func (r *runner) emitObject(bucket string, o s3t.Object) {
 	key := aws(o.Key)
-	size := o.Size
+	size := sizeOf(o)
 	r.emit(lsRecord{URI: cli.FormatS3URI(bucket, key), Key: key, Name: path.Base(key), Type: "object",
 		Size: &size, LastModified: o.LastModified, ETag: strings.Trim(aws(o.ETag), `"`), StorageClass: string(o.StorageClass)},
-		"%s %10d %s\n", stamp(o.LastModified), o.Size, key)
+		"%s %10d %s\n", stamp(o.LastModified), size, key)
 }
 
 // writeJSON writes v as one line, or indented as a document.
@@ -76,15 +85,21 @@ func (o *opts) setPredicate(name, v string) error {
 			return usagef("--name %q: %v", v, err)
 		}
 		o.name = v
+	case "where":
+		q, err := match.Parse(v)
+		if err != nil {
+			return usagef("--where %q: %v", v, err)
+		}
+		o.where = q
 	case "larger", "smaller":
-		n, err := parseSize(v)
+		n, err := match.ParseSize(v)
 		if err != nil {
 			return usagef("--%s %q: %v", name, v, err)
 		}
 		if name == "larger" {
-			o.larger, o.hasLarger = n, true
+			o.preds = append(o.preds, match.SizeOver(n))
 		} else {
-			o.smaller, o.hasSmaller = n, true
+			o.preds = append(o.preds, match.SizeUnder(n))
 		}
 	case "newer", "older":
 		t, err := parseWhen(v, time.Now())
@@ -92,37 +107,12 @@ func (o *opts) setPredicate(name, v string) error {
 			return usagef("--%s %q: %v", name, v, err)
 		}
 		if name == "newer" {
-			o.newer = t
+			o.preds = append(o.preds, match.ModAfter(t))
 		} else {
-			o.older = t
+			o.preds = append(o.preds, match.ModBefore(t))
 		}
 	}
 	return nil
-}
-
-// parseSize reads a size: plain bytes, a one-letter binary suffix as find
-// and du use it (10k, 100M, 2G, 1T — powers of 1024), or any unit
-// go-humanize understands (1.5GiB, 100MB).
-func parseSize(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("empty size")
-	}
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
-		return n, nil
-	}
-	mult := map[byte]float64{'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30, 't': 1 << 40}
-	last := s[len(s)-1] | 0x20
-	if m, ok := mult[last]; ok {
-		if f, err := strconv.ParseFloat(s[:len(s)-1], 64); err == nil && f >= 0 {
-			return int64(f * m), nil
-		}
-	}
-	n, err := humanize.ParseBytes(s)
-	if err != nil {
-		return 0, fmt.Errorf("want bytes, or a size such as 10k, 100M, 2G or 1.5GiB")
-	}
-	return int64(n), nil
 }
 
 // parseWhen reads a point in time: a date, an RFC 3339 time, or an age
@@ -144,50 +134,37 @@ func parseWhen(s string, now time.Time) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("want a date (2025-01-31), a time (2025-01-31T12:00:00Z) or an age (90m, 12h, 7d)")
 }
 
-// findFilter is find's predicates compiled.
+// findFilter is find's predicates compiled: --name, and the --where query with
+// the --larger family added to its conditions.
 type findFilter struct {
-	name         match.Matcher
-	hasName      bool
-	larger       int64
-	smaller      int64
-	hasLarger    bool
-	hasSmaller   bool
-	newer, older time.Time
-	prefix       string
+	name   match.Matcher
+	where  match.Query
+	prefix string
+	now    time.Time
 }
 
 func newFindFilter(o opts, prefix string) findFilter {
-	f := findFilter{larger: o.larger, smaller: o.smaller, hasLarger: o.hasLarger, hasSmaller: o.hasSmaller,
-		newer: o.newer, older: o.older, prefix: prefix}
-	if o.name != "" {
-		f.name, f.hasName = match.Must(o.name), true
-	}
+	f := findFilter{name: match.Must(o.name), where: o.where, prefix: prefix, now: time.Now()}
+	f.where.Preds = append(slices.Clone(f.where.Preds), o.preds...)
 	return f
 }
 
-// keep applies every predicate. --name matches the key relative to the
+// keep applies every predicate. A name pattern matches the key relative to the
 // searched prefix or the base name, so "*.log" finds logs at any depth and
 // "2024/" finds a folder's contents.
-func (f findFilter) keep(key string, size int64, mod *time.Time) bool {
-	if f.hasName {
-		rel := strings.TrimPrefix(key, f.prefix)
-		if !f.name.Match(rel) && !f.name.Match(path.Base(key)) {
+func (f findFilter) keep(o s3t.Object) bool {
+	key := aws(o.Key)
+	rel, base := strings.TrimPrefix(key, f.prefix), path.Base(key)
+	for _, m := range []match.Matcher{f.name, f.where.Name} {
+		if !m.Match(rel) && !m.Match(base) {
 			return false
 		}
 	}
-	if f.hasLarger && size <= f.larger {
-		return false
+	e := match.Entry{Size: sizeOf(o), Class: string(o.StorageClass), IsDir: strings.HasSuffix(key, "/")}
+	if o.LastModified != nil {
+		e.Mod = *o.LastModified
 	}
-	if f.hasSmaller && size >= f.smaller {
-		return false
-	}
-	if !f.newer.IsZero() && (mod == nil || !mod.After(f.newer)) {
-		return false
-	}
-	if !f.older.IsZero() && (mod == nil || !mod.Before(f.older)) {
-		return false
-	}
-	return true
+	return f.where.MatchAttrs(e, f.now)
 }
 
 // ---- find ----
@@ -206,7 +183,7 @@ func (r *runner) find(ctx context.Context) error {
 	found := 0
 	err = r.mdl.ListObjectsStream(ctx, prefix, bucket, func(page []s3t.Object, _ int) bool {
 		for _, o := range page {
-			if f.keep(aws(o.Key), o.Size, o.LastModified) {
+			if f.keep(o) {
 				found++
 				r.emitObject(u.Bucket, o)
 			}
@@ -440,7 +417,7 @@ func (r *runner) du(ctx context.Context) error {
 	t := newDuTally(prefix, r.o.depth)
 	err = r.mdl.ListObjectsStream(ctx, prefix, bucket, func(page []s3t.Object, total int) bool {
 		for _, o := range page {
-			t.add(aws(o.Key), o.Size, string(o.StorageClass))
+			t.add(aws(o.Key), sizeOf(o), string(o.StorageClass))
 		}
 		if !r.o.quiet && total > 0 && total%100000 < len(page) {
 			r.note("… %d objects so far", total)

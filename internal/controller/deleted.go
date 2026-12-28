@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/rivo/tview"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/ops"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 )
 
@@ -177,31 +177,7 @@ func undeleteConfirmText(ts []model.DeletedObject) string {
 	return b.String()
 }
 
-// runUndelete removes each marker and reports. Off the UI goroutine.
+// runUndelete hands the confirmed undeletes to the shared runner.
 func (c *Controller) runUndelete(mdl *model.Model, bucket *model.Object, ts []model.DeletedObject) {
-	go func() {
-		res := newOpResult("Undelete")
-		restored, failures, err := mdl.UndeleteMany(context.Background(), bucket, ts)
-		for i := 0; i < restored; i++ {
-			res.ok()
-		}
-		for _, f := range failures {
-			res.fail(retryItem{label: f.Key}, f.Err)
-		}
-		if err != nil {
-			// A whole batch failed: what was not restored nor reported is
-			// failed too, so the count the user sees adds up.
-			for i := restored + len(failures); i < len(ts); i++ {
-				res.fail(retryItem{label: "(not attempted)"}, err)
-			}
-		}
-		c.logActivity("Undelete in %s: %d restored, %d failed", *bucket.Key, res.okCount, len(res.failures))
-		if len(res.failures) > 0 {
-			c.error("Undelete", fmt.Errorf("%d of %d failed; first: %s: %v",
-				len(res.failures), len(ts), res.failures[0].item.label, res.failures[0].err))
-		} else {
-			c.success(fmt.Sprintf("Undeleted %d object(s)", res.okCount))
-		}
-		c.updateList()
-	}()
+	c.runner().Start(&ops.Undelete{Bucket: bucket, Items: ts, Undeleter: mdl})
 }

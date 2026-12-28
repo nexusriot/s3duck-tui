@@ -21,7 +21,7 @@ func TestParseChord(t *testing.T) {
 		{"Space", tcell.KeyRune, ' ', 0},
 		{"Enter", tcell.KeyEnter, 0, 0},
 		{"Esc", tcell.KeyEsc, 0, 0},
-		{"Backspace", tcell.KeyBackspace2, 0, 0},
+		{"Backspace", tcell.KeyBackspace, 0, 0},
 		{"Del", tcell.KeyDelete, 0, 0},
 		{"F5", tcell.KeyF5, 0, 0},
 		{"Tab", tcell.KeyTab, 0, 0},

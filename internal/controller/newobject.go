@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -147,7 +148,8 @@ func (c *Controller) writeNewObject(mdl *model.Model, bucket *model.Object, key,
 	}
 
 	// The second look: something may have written the key while the editor
-	// was open, and this must create, never replace.
+	// was open, and this must create, never replace. The write below is
+	// conditional too, which settles it where the server supports that.
 	free, err = check()
 	if err != nil || !free {
 		keepTemp = true
@@ -163,8 +165,12 @@ func (c *Controller) writeNewObject(mdl *model.Model, bucket *model.Object, key,
 	// encryption and checksum from the profile, as for an upload.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := mdl.PutBytes(ctx, bucket, key, data, model.ObjectContent{}); err != nil {
+	if err := mdl.CreateBytes(ctx, bucket, key, data, model.ObjectContent{}); err != nil {
 		keepTemp = true
+		if errors.Is(err, model.ErrExists) {
+			c.error("New object: not saved", fmt.Errorf("%s was created by someone else while you were writing; your text is kept at %s", key, tmpPath))
+			return
+		}
 		c.error("New object: upload failed", fmt.Errorf("%v\nyour text is kept at %s", err, tmpPath))
 		return
 	}

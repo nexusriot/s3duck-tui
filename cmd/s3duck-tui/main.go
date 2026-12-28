@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
+	"github.com/nexusriot/s3duck-tui/internal/buildinfo"
 	"github.com/nexusriot/s3duck-tui/internal/cli"
 	"github.com/nexusriot/s3duck-tui/internal/controller"
 	"github.com/nexusriot/s3duck-tui/internal/headless"
@@ -33,6 +35,7 @@ func run(args []string) int {
 	}
 	if opts.Version {
 		fmt.Println(widgets.VersionText())
+		fmt.Println(buildinfo.Summary())
 		return 0
 	}
 	if opts.ConfigPath != "" {
@@ -55,6 +58,15 @@ func run(args []string) int {
 
 	if opts.Theme == "" {
 		opts.Theme = os.Getenv("S3DUCK_THEME")
+	}
+
+	if v := os.Getenv("S3DUCK_MOUSE"); v != "" && !opts.Mouse {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: S3DUCK_MOUSE=%q: want 1 or 0\n", prog, v)
+			return 2
+		}
+		opts.Mouse = on
 	}
 
 	c := controller.NewController(opts)

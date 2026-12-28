@@ -114,7 +114,7 @@ func splitXMLUnsafe(ids []s3t.ObjectIdentifier) (bulk, single []s3t.ObjectIdenti
 // deleteOne removes one key (and version, when the id names one) with
 // DeleteObject, for the keys splitXMLUnsafe set aside.
 func (m *Model) deleteOne(ctx context.Context, bucket string, id s3t.ObjectIdentifier) error {
-	_, err := m.Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	_, err := m.api(ctx, bucket).DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket:    aws.String(bucket),
 		Key:       id.Key,
 		VersionId: id.VersionId,

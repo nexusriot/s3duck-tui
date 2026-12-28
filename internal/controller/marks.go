@@ -11,8 +11,9 @@ import (
 )
 
 // Marking by pattern, Midnight Commander's + / - / *: mark every visible item
-// whose name matches, unmark them, or flip every mark. The pattern is the
-// filter's own query syntax (text, *.glob, re:regex), matched against the
+// that matches, unmark them, or flip every mark. The pattern is the
+// filter's own query syntax (text, *.glob, re:regex, size:>1G …), with the name
+// part matched against the
 // name shown in the listing, and "visible" means what the filter currently
 // lets through — the same scope Ctrl+S (mark everything visible) uses, so
 // marks never land on rows the user cannot see.
@@ -37,7 +38,7 @@ func namesMatching(scope []*model.Object, m matcher, filesOnly bool) []string {
 		if o.Key == nil || (filesOnly && o.Ot != model.File) {
 			continue
 		}
-		if m.match(*o.Key) {
+		if m.matchObject(o) {
 			out = append(out, objKey(o))
 		}
 	}
@@ -50,9 +51,9 @@ func (c *Controller) MarkByPattern(mark bool) {
 	if !c.canMark() {
 		return
 	}
-	verb, title := "Mark", " Mark matching — text, *.glob or re:regex "
+	verb, title := "Mark", " Mark matching — *.glob, re:regex, size:>1G, age:>30d "
 	if !mark {
-		verb, title = "Unmark", " Unmark matching — text, *.glob or re:regex "
+		verb, title = "Unmark", " Unmark matching — *.glob, re:regex, size:>1G, age:>30d "
 	}
 	pattern := c.lastMarkPattern
 	if pattern == "" {

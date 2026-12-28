@@ -35,13 +35,19 @@ type Purge struct {
 	// What names the selection for the job label ("3 item(s)", "docs/").
 	What    string
 	Deleter VersionDeleter
+	// Warning is one more thing to say in the confirmation.
+	Warning string
 }
 
 func (p *Purge) Describe() Descriptor {
+	confirm := PurgeConfirmText(bucketLabel(p.Bucket), p.What, p.Mode, model.SummarizePurge(p.Refs))
+	if p.Warning != "" {
+		confirm += "\n\n" + p.Warning
+	}
 	return Descriptor{
 		Kind:         KindPurge,
 		Title:        fmt.Sprintf("%s in %s", p.What, bucketLabel(p.Bucket)),
-		ConfirmText:  PurgeConfirmText(bucketLabel(p.Bucket), p.What, p.Mode, model.SummarizePurge(p.Refs)),
+		ConfirmText:  confirm,
 		TotalItems:   len(p.Refs),
 		RefreshAfter: true,
 	}

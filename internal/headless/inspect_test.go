@@ -9,20 +9,6 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-func TestParseSize(t *testing.T) {
-	cases := map[string]int64{"0": 0, "123": 123, "10k": 10 << 10, "100M": 100 << 20, "2G": 2 << 30, "1.5GiB": 3 << 29, "100MB": 100e6}
-	for in, want := range cases {
-		if got, err := parseSize(in); err != nil || got != want {
-			t.Errorf("parseSize(%q) = %d, %v; want %d", in, got, err, want)
-		}
-	}
-	for _, bad := range []string{"", "x", "-5", "10q"} {
-		if _, err := parseSize(bad); err == nil {
-			t.Errorf("parseSize(%q) accepted", bad)
-		}
-	}
-}
-
 func TestParseWhen(t *testing.T) {
 	now := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC)
 	if got, _ := parseWhen("7d", now); !got.Equal(now.Add(-7 * 24 * time.Hour)) {
@@ -41,11 +27,14 @@ func TestParseWhen(t *testing.T) {
 
 func TestParseNewFlags(t *testing.T) {
 	o, err := parse("find", []string{"s3://b/", "--name", "*.log", "--larger", "1k", "--older=2d", "--json"})
-	if err != nil || o.name != "*.log" || !o.hasLarger || o.larger != 1024 || o.older.IsZero() || !o.json {
+	if err != nil || o.name != "*.log" || len(o.preds) != 2 || o.preds[0].Text != "size:>1024" || !o.json {
 		t.Errorf("%+v %v", o, err)
 	}
 	if _, err := parse("find", []string{"--name", "re:("}); err == nil {
 		t.Error("broken regex accepted")
+	}
+	if _, err := parse("find", []string{"--where", "size:>big"}); err == nil || !strings.Contains(err.Error(), "want bytes") {
+		t.Errorf("broken condition: %v", err)
 	}
 	if _, err := parse("ls", []string{"--name", "x"}); err == nil {
 		t.Error("ls accepted --name")
@@ -99,6 +88,14 @@ func TestDuFindStat(t *testing.T) {
 	var rec lsRecord
 	if err := json.Unmarshal([]byte(strings.TrimSpace(res.stdout)), &rec); err != nil || rec.Key != "img/c.png" || *rec.Size != 2 || rec.URI != "s3://data/img/c.png" {
 		t.Errorf("find --json: %+v %v\n%s", rec, err, res.stdout)
+	}
+	res = run(t, "find", "-c", conf, "s3://data/", "--where", "size:4..9 type:file", "--name", "*.*")
+	if strings.Count(res.stdout, "\n") != 2 || !strings.Contains(res.stdout, "top.txt") || !strings.Contains(res.stdout, "a.log") {
+		t.Errorf("find --where: %+v", res)
+	}
+	res = run(t, "find", "-c", conf, "s3://data/", "--where", "*.log size:>4", "--smaller", "11")
+	if strings.Count(res.stdout, "\n") != 1 || !strings.Contains(res.stdout, "b.log") {
+		t.Errorf("find --where with a pattern and --smaller: %+v", res)
 	}
 	// The fake dates every object 2026-11-01 12:00 UTC.
 	res = run(t, "find", "-c", conf, "s3://data/", "--newer", "2026-10-31T00:00:00Z")

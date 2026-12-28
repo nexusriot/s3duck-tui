@@ -6,10 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/rivo/tview"
 
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/ops"
 	"github.com/nexusriot/s3duck-tui/internal/session"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
@@ -65,28 +67,23 @@ func (c *Controller) trashPrefix() string {
 	return c.activeConfig.Trashed()
 }
 
-// trashTarget moves one delete target under the trash prefix. It is a
-// server-side move (copy + delete of exactly what was copied), so no bytes
-// cross the wire and the semantics match the ordinary move path.
-//
-// Deleting something that is *already* in the trash removes it for real:
-// otherwise the trash could never be emptied, and each attempt would nest a
-// deeper copy of it inside itself.
+// trashTarget deletes one target the way runDelete would, for a flow with a
+// report of its own.
 func (c *Controller) trashTarget(ctx context.Context, mdl *model.Model, bucket *model.Object, t deleteTarget, trash string) error {
-	if isTrashed(trash, t.key) {
-		key := t.key
-		return mdl.Delete(ctx, &key, bucket)
+	res := deleteOp(mdl, bucket, []deleteTarget{t}, trash).Run(ctx, quietReporter{c})
+	if len(res.Failures) > 0 {
+		return res.Failures[0].Err
 	}
-	dst := trashKeyFor(trash, trashStamp(time.Now()), t.key)
-	if t.isFolder {
-		// MoveKeys wants both prefixes slash-terminated; trashKeyFor keeps
-		// the source's trailing slash, so dst already is.
-		_, err := mdl.MoveKeys(ctx, bucket, bucket, t.key, dst, true, nil, nil)
-		return err
-	}
-	_, err := mdl.MoveKeys(ctx, bucket, bucket, t.key, dst, false, nil, nil)
-	return err
+	return ctx.Err()
 }
+
+// quietReporter is for an operation run inside another flow: it keeps the log
+// lines and drops the progress.
+type quietReporter struct{ c *Controller }
+
+func (quietReporter) Progress(ops.Progress)         {}
+func (quietReporter) Ask(ops.Question) ops.Answer   { return ops.AnswerNo }
+func (r quietReporter) Log(format string, a ...any) { r.c.logActivity(format, a...) }
 
 // EmptyTrash removes the profile's trash prefix outright, after a confirmation
 // stating what it holds. This is the delete that is never diverted.
@@ -120,7 +117,7 @@ func (c *Controller) EmptyTrash() {
 		}
 		for _, o := range objs {
 			target.objects++
-			target.bytes += o.Size
+			target.bytes += aws.ToInt64(o.Size)
 		}
 		if target.objects == 0 {
 			c.shell.Do(wait.Close)
@@ -179,7 +176,7 @@ func (c *Controller) RestoreFromTrash() {
 			names = []string{n}
 		}
 	}
-	var ops []restoreOp
+	var items []restoreOp
 	for _, n := range names {
 		o, ok := c.pane().Lookup(n)
 		if !ok || o.Ot == model.Bucket || o.FullPath == nil {
@@ -194,9 +191,9 @@ func (c *Controller) RestoreFromTrash() {
 		if o.Ot == model.File && o.Size != nil {
 			size = *o.Size
 		}
-		ops = append(ops, restoreOp{src: src, dst: dst, isFolder: o.Ot == model.Folder, name: n, size: size})
+		items = append(items, restoreOp{src: src, dst: dst, isFolder: o.Ot == model.Folder, name: n, size: size})
 	}
-	if len(ops) == 0 {
+	if len(items) == 0 {
 		c.error("Nothing to restore", fmt.Errorf("select items inside %s — only objects in the trash carry the key they came from", trash))
 		return
 	}
@@ -211,7 +208,7 @@ func (c *Controller) RestoreFromTrash() {
 	c.confirmOverwrites(mdl, bucket, "Restore",
 		func() ([]string, error) {
 			var keys []string
-			for _, op := range ops {
+			for _, op := range items {
 				planned, err := mdl.PlannedCopyKeys(context.Background(), bucket, bucket, op.src, op.dst, op.isFolder)
 				if err != nil {
 					return nil, err
@@ -221,113 +218,36 @@ func (c *Controller) RestoreFromTrash() {
 			return keys, nil
 		},
 		func(skip map[string]bool) {
-			c.runTrashRestore(mdl, bucket, ops, skip, pane, scope)
+			c.runTrashRestore(mdl, bucket, items, skip, pane, scope)
 		})
 }
 
-// runTrashRestore executes the confirmed restores behind a progress modal.
-// Runs on the UI goroutine; skip holds the destination keys the user chose to
-// leave alone when the overwrite check found them already occupied. (Not to be
-// confused with runRestore, which is the Glacier one.)
+// runTrashRestore hands the confirmed restores to the shared runner. skip holds
+// the destination keys the user chose to leave alone when the overwrite check
+// found them occupied. (Not to be confused with runRestore, the Glacier one.)
 //
-// pane and scope are where the items were marked, captured up front: the
-// marks are dropped there, wherever the user has navigated by then.
-func (c *Controller) runTrashRestore(mdl *model.Model, bucket *model.Object, ops []restoreOp, skip map[string]bool, pane *session.Pane, scope string) {
-	lay, progress, ctx, cancel := c.cancellableWait("Restoring from trash...")
-	go func() {
-		defer cancel()
-		res := newOpResult("Restore")
-		canceled := false
-
-		// Marked files go back together: copied in parallel and removed from
-		// the trash in one DeleteObjects batch, rather than a HEAD, a copy and
-		// a delete each, one file at a time. Only files whose way back is
-		// theirs alone are batched — two trash copies of one key restore in
-		// order, below, as they always have.
-		batched := map[int]bool{}
-		dsts := map[string]int{}
-		for _, op := range ops {
-			if !op.isFolder {
-				dsts[op.dst]++
-			}
+// pane and scope are where the items were marked: the marks are dropped there,
+// wherever the user has navigated by then.
+func (c *Controller) runTrashRestore(mdl *model.Model, bucket *model.Object, items []restoreOp, skip map[string]bool, pane *session.Pane, scope string) {
+	op := &ops.PairMove{
+		Name: "Restore", Title: fmt.Sprintf("%d item(s) from the trash", len(items)),
+		Skip: skip, Mover: mdl,
+	}
+	names := map[string]string{}
+	for _, it := range items {
+		names[it.src] = it.name
+		op.Pairs = append(op.Pairs, ops.Transfer{
+			SrcBucket: bucket, DstBucket: bucket, SrcKey: it.src, DstKey: it.dst, IsFolder: it.isFolder,
+			Size: it.size, SizeKnown: !it.isFolder && it.size != model.SizeUnknown,
+		})
+	}
+	op.OnMoved = func(moved []ops.Transfer) {
+		for _, t := range moved {
+			pane.UnselectIn(scope, names[t.SrcKey])
+			c.logActivity("Restored %s -> %s", t.SrcKey, t.DstKey)
 		}
-		var moves []model.FileMove
-		var idx []int
-		for i, op := range ops {
-			if op.isFolder || dsts[op.dst] > 1 {
-				continue
-			}
-			batched[i] = true
-			if skip[op.dst] {
-				continue
-			}
-			moves = append(moves, model.FileMove{Src: op.src, Dst: op.dst, Size: op.size})
-			idx = append(idx, i)
-		}
-		if len(batched) < 2 {
-			batched = nil
-		} else {
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf("Restoring\n%d files", len(moves)))
-			})
-			errs := mdl.TransferFiles(ctx, bucket, bucket, moves, true, nil)
-			moved := map[int]bool{}
-			for _, i := range idx {
-				moved[i] = true
-			}
-			for i, op := range ops {
-				if !batched[i] {
-					continue
-				}
-				if !moved[i] {
-					res.skip() // the user kept what is at the destination
-					continue
-				}
-				if err, bad := errs[op.src]; bad {
-					if ctx.Err() != nil {
-						canceled = true
-						continue
-					}
-					res.fail(retryItem{label: op.src}, err)
-					continue
-				}
-				res.ok()
-				pane.UnselectIn(scope, op.name)
-				c.logActivity("Restored %s -> %s", op.src, op.dst)
-			}
-		}
-
-		for i, op := range ops {
-			if batched[i] {
-				continue
-			}
-			if ctx.Err() != nil {
-				canceled = true
-				break
-			}
-			i, op := i, op
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf("Restoring\n%d/%d\n%s", i+1, len(ops), tview.Escape(op.dst)))
-			})
-			moved, err := mdl.MoveKeys(ctx, bucket, bucket, op.src, op.dst, op.isFolder, skip, nil)
-			if err != nil {
-				res.fail(retryItem{label: op.src}, err)
-				continue
-			}
-			// Nothing moved with a skip list in force means the user declined
-			// this one: it stays in the trash, and reporting it as restored
-			// would be a lie about where the object is.
-			if moved == 0 && len(skip) > 0 {
-				res.skip()
-				continue
-			}
-			res.ok()
-			pane.UnselectIn(scope, op.name)
-			c.logActivity("Restored %s -> %s", op.src, op.dst)
-		}
-		c.reportOpResult(lay, progress, res, canceled, nil)
-		c.updateList()
-	}()
+	}
+	c.runner().Start(op)
 }
 
 // trashSummaryLine describes the safe-delete setting for the profile details

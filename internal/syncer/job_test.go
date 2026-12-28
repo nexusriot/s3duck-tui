@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/nexusriot/s3duck-tui/internal/config"
@@ -72,5 +73,14 @@ func TestNamesMatchConstants(t *testing.T) {
 	}
 	if len(directionNames) != len(DirectionLabels()) || len(policyNames) != len(ConflictPolicyLabels()) {
 		t.Error("names and labels disagree in length")
+	}
+}
+
+// Excludes only have paths to look at. A condition there is refused: read as
+// text it would exclude nothing, and a delete-extraneous sync relies on it.
+func TestExcludeRefusesConditions(t *testing.T) {
+	err := Spec{Exclude: []string{"*.tmp", "size:>1G"}, Dir: Upload, LocalDir: "/x", DstBucket: model.BucketObject("b")}.Validate()
+	if err == nil || !strings.Contains(err.Error(), "size:>1G") {
+		t.Errorf("err = %v", err)
 	}
 }

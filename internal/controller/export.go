@@ -10,6 +10,7 @@ import (
 	"github.com/rivo/tview"
 
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
+	"github.com/nexusriot/s3duck-tui/internal/model"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 	u "github.com/nexusriot/s3duck-tui/internal/utils"
 )
@@ -57,7 +58,7 @@ func exportName(name string) string {
 // isAWSEndpoint reports a profile aimed at AWS itself, where the tools pick
 // the endpoint from the region and an explicit one would only pin it.
 func isAWSEndpoint(baseURL string) bool {
-	return strings.TrimSpace(baseURL) == "" || strings.Contains(endpointHost(baseURL), "amazonaws.com")
+	return model.IsAWSEndpoint(baseURL)
 }
 
 // shellQuote quotes a word for a POSIX shell.
@@ -68,6 +69,18 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// proxyNote says how to get the profile's proxy in a tool that only reads it
+// from the environment. A password in the URL is masked like any secret.
+func proxyNote(p *cfg.Config) string {
+	switch p.Proxy {
+	case "":
+		return ""
+	case model.ProxyNone:
+		return "\n# This profile bypasses the proxy: unset HTTPS_PROXY and HTTP_PROXY first.\n"
+	}
+	return fmt.Sprintf("\n# This profile uses a proxy: export HTTPS_PROXY=%s first.\n", shellQuote(modelConfigFor(p).ProxyInUse()))
 }
 
 // profileRegion is the region a profile names, or "" when it leaves it to the
@@ -104,11 +117,37 @@ func exportAWSProfile(p *cfg.Config) string {
 		}
 		if custom {
 			// endpoint_url in the config file needs AWS CLI v2.13 or newer.
-			// Path-style because that is how this app addresses a custom
-			// endpoint (bucket in the path, host left alone).
 			fmt.Fprintf(&b, "endpoint_url = %s\n", strings.TrimRight(p.BaseUrl, "/"))
-			b.WriteString("s3 =\n  addressing_style = path\n")
 		}
+		var s3 []string
+		switch {
+		case p.Addressing == model.AddressingVirtual || p.Addressing == model.AddressingPath:
+			s3 = append(s3, "addressing_style = "+p.Addressing)
+		case custom:
+			s3 = append(s3, "addressing_style = path")
+		}
+		if p.DualStack {
+			s3 = append(s3, "use_dualstack_endpoint = true")
+		}
+		if p.Accelerate {
+			s3 = append(s3, "use_accelerate_endpoint = true")
+		}
+		if len(s3) > 0 {
+			fmt.Fprintf(&b, "s3 =\n  %s\n", strings.Join(s3, "\n  "))
+		}
+		if p.CABundle != "" {
+			fmt.Fprintf(&b, "ca_bundle = %s\n", p.CABundle)
+		}
+	}
+	// notes are the options the AWS CLI has no config key for.
+	notes := func() {
+		if p.IgnoreSsl {
+			b.WriteString("\n# This profile skips TLS verification: add --no-verify-ssl to aws commands.\n")
+		}
+		if p.RequestPayer {
+			b.WriteString("\n# This profile pays for requests: add --request-payer requester to aws commands.\n")
+		}
+		b.WriteString(proxyNote(p))
 	}
 
 	if p.Anonymous {
@@ -117,9 +156,7 @@ func exportAWSProfile(p *cfg.Config) string {
 		b.WriteString("# ~/.aws/config (anonymous: no credentials)\n")
 		fmt.Fprintf(&b, "[profile %s]\n", name)
 		writeEndpoint()
-		if p.IgnoreSsl {
-			b.WriteString("\n# This profile skips TLS verification: add --no-verify-ssl to aws commands.\n")
-		}
+		notes()
 		fmt.Fprintf(&b, "\n# Then: aws s3 ls s3://%s/ --no-sign-request --profile %s\n", anonymousExampleBucket(p), name)
 		return b.String()
 	}
@@ -140,9 +177,7 @@ func exportAWSProfile(p *cfg.Config) string {
 			fmt.Fprintf(&b, "aws_session_token = %s\n", sessionPlaceholder)
 		}
 	}
-	if p.IgnoreSsl {
-		b.WriteString("\n# This profile skips TLS verification: add --no-verify-ssl to aws commands.\n")
-	}
+	notes()
 	fmt.Fprintf(&b, "\n# Then: aws s3 ls --profile %s\n", awsCLIProfileName(p))
 	return b.String()
 }
@@ -180,6 +215,13 @@ func exportMCAlias(p *cfg.Config) string {
 		b.WriteString("# The profile uses temporary credentials (a session token), which\n")
 		b.WriteString("# `mc alias set` cannot take: export them through MC_HOST_<alias> instead.\n")
 	}
+	if p.CABundle != "" {
+		fmt.Fprintf(&b, "# mc has no per-alias CA bundle: copy %s into ~/.mc/certs/CAs/.\n", p.CABundle)
+	}
+	if p.RequestPayer || p.DualStack || p.Accelerate {
+		b.WriteString("# mc has no setting for this profile's requester-pays, dual-stack or acceleration options.\n")
+	}
+	b.WriteString(proxyNote(p))
 	if p.Anonymous {
 		// mc treats an alias with empty keys as anonymous.
 		fmt.Fprintf(&b, "mc alias set %s %s '' '' --api S3v4\n", shellQuote(exportName(p.Name)), shellQuote(url))
@@ -194,7 +236,11 @@ func exportMCAlias(p *cfg.Config) string {
 		access = "<access key id>"
 	}
 	lookup := "on"
-	if isAWSEndpoint(p.BaseUrl) {
+	switch {
+	case p.Addressing == model.AddressingVirtual:
+		lookup = "off"
+	case p.Addressing == model.AddressingPath:
+	case isAWSEndpoint(p.BaseUrl):
 		lookup = "auto"
 	}
 	fmt.Fprintf(&b, "mc alias set %s %s %s %s --api S3v4 --path %s\n",
@@ -239,11 +285,29 @@ func exportRcloneRemote(p *cfg.Config) string {
 	}
 	if !isAWSEndpoint(p.BaseUrl) {
 		fmt.Fprintf(&b, "endpoint = %s\n", strings.TrimRight(p.BaseUrl, "/"))
+	}
+	switch {
+	case p.Addressing == model.AddressingVirtual:
+		b.WriteString("force_path_style = false\n")
+	case p.Addressing == model.AddressingPath || !isAWSEndpoint(p.BaseUrl):
 		b.WriteString("force_path_style = true\n")
+	}
+	if p.RequestPayer {
+		b.WriteString("requester_pays = true\n")
+	}
+	if p.DualStack {
+		b.WriteString("use_dual_stack = true\n")
+	}
+	if p.Accelerate {
+		b.WriteString("use_accelerate_endpoint = true\n")
 	}
 	if p.IgnoreSsl {
 		b.WriteString("\n# This profile skips TLS verification: add --no-check-certificate to rclone commands.\n")
 	}
+	if p.CABundle != "" {
+		fmt.Fprintf(&b, "\n# This profile trusts a private CA: add --ca-cert %s to rclone commands.\n", shellQuote(p.CABundle))
+	}
+	b.WriteString(proxyNote(p))
 	fmt.Fprintf(&b, "\n# Then: rclone lsd %s:\n", name)
 	return b.String()
 }

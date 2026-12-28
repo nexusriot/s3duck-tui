@@ -1,0 +1,53 @@
+name: Release
+
+# Only a tag pushed by hand starts this. Nothing in the repository creates one.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: tag matches the version in the tree
+        run: |
+          version="$(sed -n 's/^VERSION *?= *//p' Makefile)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME, but the Makefile says $version" >&2
+            exit 1
+          fi
+
+      - name: make check
+        run: make check
+
+      - name: make all
+        run: make all
+
+      # A Homebrew formula, an AUR -bin PKGBUILD and a Scoop manifest, with the
+      # checksums just computed. They are attached to the release; copying them
+      # to a tap, the AUR or a bucket stays a manual step, since that needs
+      # credentials this workflow does not have.
+      - name: package-manager manifests
+        run: make manifests
+
+      - name: publish
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            dist/*
+            build/*.deb
+            build/*.rpm
+            build/*.pkg
+            build/*-setup.exe
+            build/manifests/*
+            SHA256SUMS

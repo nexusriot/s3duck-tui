@@ -69,7 +69,7 @@ func (r *Runner) launch(op ops.Operation, d ops.Descriptor) {
 
 	var lay *shell.Layer
 	progress := tview.NewModal().
-		SetText(tview.Escape(fmt.Sprintf("Starting %s...\n", d.Kind))).
+		SetText(tview.Escape(fmt.Sprintf("Starting %s...\n", strings.ToLower(heading(d))))).
 		AddButtons([]string{"Background", "Cancel"})
 	progress.SetDoneFunc(func(_ int, label string) {
 		switch label {
@@ -107,6 +107,7 @@ func (r *Runner) launch(op ops.Operation, d ops.Descriptor) {
 			// press landing between it and this closure got neither the
 			// summary (the modal was gone) nor the notice and bell (Finish
 			// had already seen a foreground job).
+			job.SetNote(res.Paused)
 			r.Queue.Finish(job, res.Canceled, res.Failed())
 			if job.IsBackgrounded() || !lay.IsOpen() {
 				// A Background press racing completion already took the modal
@@ -218,7 +219,7 @@ func (r *Runner) finished(d ops.Descriptor) {
 // wording are testable without a terminal.
 func SummaryText(d ops.Descriptor, res ops.Result) string {
 	var b strings.Builder
-	head := titleCase(string(d.Kind))
+	head := heading(d)
 	// A cancel that lands after the last unit finished stopped nothing: the
 	// files are all in place, and "canceled" would send the user looking for
 	// a partial that is not there (or deleting a complete one).
@@ -233,7 +234,11 @@ func SummaryText(d ops.Descriptor, res ops.Result) string {
 		fmt.Fprintf(&b, "%s complete.\n\n", head)
 	}
 
-	fmt.Fprintf(&b, "Done: %d of %d\n", res.Done, d.TotalItems)
+	done := d.DoneLabel
+	if done == "" {
+		done = "Done"
+	}
+	fmt.Fprintf(&b, "%s: %d of %d\n", done, res.Done, d.TotalItems)
 	if res.Skipped > 0 {
 		fmt.Fprintf(&b, "Skipped: %d\n", res.Skipped)
 	}
@@ -248,7 +253,12 @@ func SummaryText(d ops.Descriptor, res ops.Result) string {
 		// how much actually moved.
 		fmt.Fprintf(&b, "Objects written: %d\n", res.Objects)
 	}
-	fmt.Fprintf(&b, "Transferred: %s\n", humanize.IBytes(uint64(res.Bytes)))
+	if !d.ServerSide {
+		fmt.Fprintf(&b, "Transferred: %s\n", humanize.IBytes(uint64(res.Bytes)))
+	}
+	if res.Note != "" {
+		fmt.Fprintf(&b, "%s\n", res.Note)
+	}
 	if res.Verified > 0 || res.Unverified > 0 {
 		fmt.Fprintf(&b, "Verified: %d", res.Verified)
 		if res.Unverified > 0 {
@@ -268,6 +278,14 @@ func SummaryText(d ops.Descriptor, res ops.Result) string {
 
 	b.WriteString("\nPress Done to return.")
 	return b.String()
+}
+
+// heading is what an operation is called in its report.
+func heading(d ops.Descriptor) string {
+	if d.Name != "" {
+		return d.Name
+	}
+	return titleCase(string(d.Kind))
 }
 
 // titleCase upper-cases the first letter. The kinds are ASCII words, so this
@@ -365,7 +383,7 @@ func (u *uiReporter) Log(format string, args ...any) {
 // ETA can be tested without a terminal.
 func ProgressText(d ops.Descriptor, p ops.Progress, elapsed time.Duration) string {
 	if p.Phase != "" {
-		return fmt.Sprintf("%s: %s\n%d / %d", d.Kind, p.Phase, p.Items, p.TotalItems)
+		return fmt.Sprintf("%s: %s\n%d / %d", strings.ToLower(heading(d)), p.Phase, p.Items, p.TotalItems)
 	}
 	active := strings.Join(p.Active, "  ")
 	const maxActive = 50
@@ -381,7 +399,7 @@ func ProgressText(d ops.Descriptor, p ops.Progress, elapsed time.Duration) strin
 	// counts those instead of pretending to a byte rate it cannot measure.
 	if p.ByObject {
 		return fmt.Sprintf("%s\n%d / %d object(s)\n%s\n\n%s",
-			titleCase(string(d.Kind)),
+			heading(d),
 			p.Items, p.TotalItems,
 			ObjRateETA(p.Items, p.TotalItems, elapsed),
 			active)
@@ -392,7 +410,7 @@ func ProgressText(d ops.Descriptor, p ops.Progress, elapsed time.Duration) strin
 		pct = float64(p.Bytes) / float64(p.TotalBytes) * 100
 	}
 	return fmt.Sprintf("%s\n%d / %d done\n%s / %s (%.1f%%)\n%s\n\n%s",
-		titleCase(string(d.Kind)),
+		heading(d),
 		p.Items, p.TotalItems,
 		humanize.IBytes(uint64(p.Bytes)), humanize.IBytes(uint64(p.TotalBytes)), pct,
 		ByteRateETA(p.Bytes, p.TotalBytes, elapsed),

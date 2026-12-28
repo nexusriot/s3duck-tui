@@ -182,6 +182,17 @@ func (v *View) PaneList(i int) *tview.List         { return v.lists[i] }
 func (v *View) PaneFilter(i int) *tview.InputField { return v.filters[i] }
 func (v *View) PaneHeader(i int) *tview.TextView   { return v.headers[i] }
 
+// ListIndexAt is the item of a one-line-per-item list drawn on screen row y,
+// or -1.
+func ListIndexAt(l *tview.List, y int) int {
+	_, top, _, height := l.GetInnerRect()
+	offset, _ := l.GetOffset()
+	if i := y - top + offset; y >= top && y < top+height && i < l.GetItemCount() {
+		return i
+	}
+	return -1
+}
+
 // ShowSinglePane lays out the primary pane beside the details panel (the
 // classic layout).
 func (v *View) ShowSinglePane() {
@@ -535,6 +546,58 @@ func sseLabels(choices []string) []string {
 // buttons and the border.
 const ProfileOptionsHeight = 20
 
+// Rows of the connection form.
+const (
+	FieldConnProxy      = "Proxy (URL, or none; blank: environment)"
+	FieldConnCA         = "CA bundle (PEM file)"
+	FieldConnAddressing = "Bucket addressing"
+	FieldConnPayer      = "Requester pays (accept the charges)"
+	FieldConnDualStack  = "Dual-stack endpoint (AWS)"
+	FieldConnAccelerate = "Transfer acceleration (AWS)"
+	FieldConnSecretIn   = "Secret key kept in"
+	FieldConnSecretCmd  = "Secret command"
+)
+
+// ConnectionOptions is the value the connection form edits.
+type ConnectionOptions struct {
+	Proxy        string
+	CABundle     string
+	Addressing   string
+	RequestPayer bool
+	DualStack    bool
+	Accelerate   bool
+	SecretIn     string
+	SecretCmd    string
+}
+
+// ConnectionFormHeight sizes the connection dialog.
+const ConnectionFormHeight = 16
+
+// NewConnectionForm builds the form for how a profile connects and where its
+// secret key lives. Rows are read back by label.
+func (v *View) NewConnectionForm(name string, o ConnectionOptions, addressing, sources []string) *tview.Form {
+	indexOf := func(list []string, want string) int {
+		for i, s := range list {
+			if s == want {
+				return i
+			}
+		}
+		return 0
+	}
+	form := tview.NewForm()
+	form.SetTitle(fmt.Sprintf(" Connection: %s ", tview.Escape(name)))
+	form.AddInputField(FieldConnProxy, o.Proxy, 32, nil, nil)
+	form.AddInputField(FieldConnCA, o.CABundle, 32, nil, nil)
+	form.AddDropDown(FieldConnAddressing, addressing, indexOf(addressing, o.Addressing), nil)
+	form.AddCheckbox(FieldConnPayer, o.RequestPayer, nil)
+	form.AddCheckbox(FieldConnDualStack, o.DualStack, nil)
+	form.AddCheckbox(FieldConnAccelerate, o.Accelerate, nil)
+	form.AddDropDown(FieldConnSecretIn, sources, indexOf(sources, o.SecretIn), nil)
+	form.AddInputField(FieldConnSecretCmd, o.SecretCmd, 32, nil, nil)
+	form.SetBorder(true)
+	return form
+}
+
 // NewSearchForm builds the recursive-search form: a query input (item 0) and an
 // "All buckets" checkbox (item 1). The caller owns the overlay, so the caller installs Esc.
 func (v *View) NewSearchForm(header string) *tview.Form {
@@ -731,13 +794,19 @@ func (v *View) NewSuccessMessageQ(header string) *tview.Modal {
 	return successQ
 }
 
-func (v *View) NewCreateForm(header string, disablePublic bool) *tview.Form {
+// FieldCreateRegion labels the region a new bucket is created in.
+const FieldCreateRegion = "Region"
+
+// NewCreateForm builds the create form. bucket adds the fields only a bucket
+// has: whether it is public, and its region (pre-filled with the profile's).
+func (v *View) NewCreateForm(header string, bucket bool, region string) *tview.Form {
 	form := tview.NewForm()
 
 	form.SetTitle(header)
 	form.AddInputField("Name", "", 52, nil, nil)
-	if disablePublic {
+	if bucket {
 		form.AddCheckbox("Public?", false, func(bool) {})
+		form.AddInputField(FieldCreateRegion, region, 52, nil, nil)
 	}
 	form.SetBorder(true)
 	return form
@@ -796,7 +865,8 @@ const helpBrowserNotes = `
     Enter/↑↓      Navigate; Enter opens a folder or a bucket
     ,             Leader key: press it, then one of the keys it lists
     Ctrl+K        Command palette — every action, searchable
-    /             Filter accepts text, *.glob or re:regex
+    /             Filter accepts text, *.glob, re:regex, and conditions:
+                  size:>100M age:>90d mod:2026-10 class:GLACIER type:file
     Esc           Stops a long listing (a partial listing stays browsable)
     l             Points the other pane at a local directory; Ctrl+Y then
                   uploads from it (the local pane never deletes)
@@ -862,7 +932,7 @@ func (v *View) HotkeysModal(profiles bool, lines []string, onClose func()) tview
 	// panel used to close on *any* key, which is why it could not be scrolled.
 	tv.SetDoneFunc(func(tcell.Key) { onClose() })
 	tv.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if event.Key() == tcell.KeyCtrlH || event.Rune() == 'q' {
+		if event.Key() == tcell.KeyCtrlH || (event.Key() == tcell.KeyRune && event.Rune() == 'q') {
 			onClose()
 			return nil
 		}

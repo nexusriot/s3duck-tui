@@ -61,3 +61,24 @@ func TestMarkPatternWithABrokenRegex(t *testing.T) {
 	u.press("Escape")
 	u.waitGone("Mark matching")
 }
+
+// Conditions narrow the listing by attribute, and what is half typed says what
+// it still wants.
+func TestFilterBySize(t *testing.T) {
+	s := newStore(t)
+	s.put("p/big.log", strings.Repeat("x", 3000))
+	s.put("p/small.log", "x")
+	h := newHome(t)
+	h.writeProfiles(h.profile(s.name, "p/"))
+
+	u := startTUI(t, h)
+	u.openProfile(s.name, "p/")
+	u.waitFor("big.log", "small.log")
+
+	u.typeText("/")
+	u.typeText("size:>")
+	u.waitFor("empty size")
+	u.typeText("1k *.log")
+	u.waitGone("small.log")
+	u.waitFor("big.log", "glob, 1 condition")
+}

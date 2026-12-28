@@ -14,7 +14,7 @@ func dupObj(key, etag string, size int64, offset time.Duration) s3t.Object {
 	return s3t.Object{
 		Key:          aws.String(key),
 		ETag:         aws.String(etag),
-		Size:         size,
+		Size:         aws.Int64(size),
 		LastModified: &when,
 	}
 }
@@ -227,7 +227,9 @@ func TestDropDupMember(t *testing.T) {
 // let the live object be deleted as "redundant", and Empty Trash then lost
 // the content. Scanning from inside the trash keeps everything.
 func TestDuplicateScanLeavesTheTrashOut(t *testing.T) {
-	obj := func(k string) s3t.Object { return s3t.Object{Key: aws.String(k), Size: 5, ETag: aws.String(`"e"`)} }
+	obj := func(k string) s3t.Object {
+		return s3t.Object{Key: aws.String(k), Size: aws.Int64(5), ETag: aws.String(`"e"`)}
+	}
 	objs := []s3t.Object{obj("photo.jpg"), obj(".s3duck-trash/20260101-000000/photo-copy.jpg")}
 	if got := findDuplicates(withoutTrash(objs, "", ".s3duck-trash/")); len(got) != 0 {
 		t.Errorf("a live object and its trashed copy were grouped: %+v", got)

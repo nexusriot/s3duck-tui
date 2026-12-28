@@ -44,14 +44,14 @@ func TestIntegrationBucketDashboardWithRealConfiguration(t *testing.T) {
 			{
 				ID:         aws.String("expire-logs"),
 				Status:     s3t.ExpirationStatusEnabled,
-				Filter:     &s3t.LifecycleRuleFilterMemberPrefix{Value: "logs/"},
-				Expiration: &s3t.LifecycleExpiration{Days: 30},
+				Filter:     &s3t.LifecycleRuleFilter{Prefix: aws.String("logs/")},
+				Expiration: &s3t.LifecycleExpiration{Days: aws.Int32(30)},
 			},
 			{
 				ID:                          aws.String("tidy-versions"),
 				Status:                      s3t.ExpirationStatusDisabled,
-				Filter:                      &s3t.LifecycleRuleFilterMemberPrefix{Value: ""},
-				NoncurrentVersionExpiration: &s3t.NoncurrentVersionExpiration{NoncurrentDays: 7},
+				Filter:                      &s3t.LifecycleRuleFilter{Prefix: aws.String("")},
+				NoncurrentVersionExpiration: &s3t.NoncurrentVersionExpiration{NoncurrentDays: aws.Int32(7)},
 			},
 		}},
 	}); err != nil {

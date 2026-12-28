@@ -26,7 +26,10 @@ const hexdumpBytes = 2 << 10
 
 // hexdump renders data in the classic 16-bytes-per-line form: offset, hex,
 // and the printable ASCII gutter that makes embedded strings readable.
-func hexdump(data []byte) string {
+func hexdump(data []byte) string { return hexdumpAt(data, 0) }
+
+// hexdumpAt numbers the rows from base, where data sits in its object.
+func hexdumpAt(data []byte, base int64) string {
 	var b strings.Builder
 	for off := 0; off < len(data); off += 16 {
 		end := off + 16
@@ -34,7 +37,7 @@ func hexdump(data []byte) string {
 			end = len(data)
 		}
 		row := data[off:end]
-		fmt.Fprintf(&b, "%08x  ", off)
+		fmt.Fprintf(&b, "%08x  ", base+int64(off))
 		for i := 0; i < 16; i++ {
 			if i < len(row) {
 				fmt.Fprintf(&b, "%02x ", row[i])
@@ -166,7 +169,8 @@ func (c *Controller) previewText(mdl *model.Model, bucket *model.Object, key str
 	wait, _, ctx, cancel := c.cancellableWait(fmt.Sprintf("Reading %s ...", key))
 	go func() {
 		defer cancel()
-		data, ctype, err := mdl.GetObjectHead(ctx, bucket, key, window)
+		head, err := mdl.ReadRange(ctx, bucket, key, 0, window, "")
+		data, ctype := head.Data, head.ContentType
 		c.shell.Do(wait.Close)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -180,49 +184,13 @@ func (c *Controller) previewText(mdl *model.Model, bucket *model.Object, key str
 			c.shell.Do(func() { c.previewImage(mdl, bucket, key, size) })
 			return
 		}
+		if head.Size >= 0 {
+			size = &head.Size // what is there now, not what was listed
+		}
 		whole := size != nil && int64(len(data)) >= *size
-		out := renderPreview(previewInput{key: key, data: data, ctype: ctype, whole: whole})
-		suffix := ""
-		if ctype != "" {
-			suffix = " · " + ctype
-		}
-		title := previewTitle(key, int64(len(data)), size, out.label+suffix)
-
-		footer := "[gray]↑↓←→/PgUp/PgDn[white] scroll · [gray]e[white] edit · [gray]Esc/q[white] close"
-		if out.raw != "" {
-			footer = "[gray]↑↓←→/PgUp/PgDn[white] scroll · [gray]r[white] raw/formatted · [gray]e[white] edit · [gray]Esc/q[white] close"
-		}
-		showingRaw := false
-		c.showTextOverlay(title, out.body, footer,
-			func(ev *tcell.EventKey, lay *shell.Layer, tv *tview.TextView) bool {
-				if ev.Key() != tcell.KeyRune {
-					return false
-				}
-				switch ev.Rune() {
-				case 'e':
-					lay.Close()
-					c.EditObject()
-					return true
-				case 'r':
-					if out.raw == "" {
-						return false
-					}
-					// Formatting is a reading aid, and every aid hides
-					// something (a CSV cell's real quoting, a JSON file's
-					// own layout); the bytes are one key away.
-					showingRaw = !showingRaw
-					if showingRaw {
-						tv.SetText(out.raw)
-						tv.SetTitle(previewTitle(key, int64(len(data)), size, "raw"+suffix))
-					} else {
-						tv.SetText(out.body)
-						tv.SetTitle(title)
-					}
-					tv.ScrollToBeginning()
-					return true
-				}
-				return false
-			})
+		v := &previewPager{c: c, mdl: mdl, bucket: bucket, key: key, ctype: ctype, etag: head.ETag, size: size,
+			head: renderPreview(previewInput{key: key, data: data, ctype: ctype, whole: whole}), headBytes: int64(len(data)), whole: whole}
+		c.shell.Do(v.open)
 	}()
 }
 
@@ -236,41 +204,46 @@ func (c *Controller) previewText(mdl *model.Model, bucket *model.Object, key str
 // through ModalClamped so it can never ask for more rows than the terminal
 // has — the mistake that made the hotkey panel's tail unreachable.
 func (c *Controller) showTextOverlay(title, body, footer string, extra func(*tcell.EventKey, *shell.Layer, *tview.TextView) bool) {
-	c.shell.Do(func() {
-		// lay is assigned below; every closure here runs after that.
-		var lay *shell.Layer
-		tv := tview.NewTextView().SetDynamicColors(true).SetScrollable(true).SetWrap(false)
-		tv.SetText(body)
-		tv.SetBorder(true).SetTitle(title)
+	c.shell.Do(func() { c.openTextOverlay(title, body, footer, extra) })
+}
 
-		foot := tview.NewTextView().SetDynamicColors(true)
-		foot.SetText(footer)
+// openTextOverlay is showTextOverlay for a caller already on the UI goroutine,
+// who gets the parts to change later.
+func (c *Controller) openTextOverlay(title, body, footer string, extra func(*tcell.EventKey, *shell.Layer, *tview.TextView) bool) (*shell.Layer, *tview.TextView, *tview.Flex) {
+	// lay is assigned below; every closure here runs after that.
+	var lay *shell.Layer
+	tv := tview.NewTextView().SetDynamicColors(true).SetScrollable(true).SetWrap(false)
+	tv.SetText(body)
+	tv.SetBorder(true).SetTitle(title)
 
-		layout := tview.NewFlex().SetDirection(tview.FlexRow).
-			AddItem(tv, 0, 1, true).
-			AddItem(foot, 1, 0, false)
+	foot := tview.NewTextView().SetDynamicColors(true)
+	foot.SetText(footer)
 
-		close := func() { lay.Close() }
-		tv.SetDoneFunc(func(key tcell.Key) {
-			switch key {
-			case tcell.KeyEsc, tcell.KeyEnter, tcell.KeyTab:
-				close()
-			}
-		})
-		tv.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
-			if extra != nil && extra(ev, lay, tv) {
-				return nil
-			}
-			if ev.Key() == tcell.KeyRune && (ev.Rune() == 'q' || ev.Rune() == 'Q') {
-				close()
-				return nil
-			}
-			return ev
-		})
+	layout := tview.NewFlex().SetDirection(tview.FlexRow).
+		AddItem(tv, 0, 1, true).
+		AddItem(foot, 1, 0, false)
 
-		lay = c.pushModalClamped(layout, 120, 40)
-		c.view.App.SetFocus(tv)
+	close := func() { lay.Close() }
+	tv.SetDoneFunc(func(key tcell.Key) {
+		switch key {
+		case tcell.KeyEsc, tcell.KeyEnter, tcell.KeyTab:
+			close()
+		}
 	})
+	tv.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
+		if extra != nil && extra(ev, lay, tv) {
+			return nil
+		}
+		if ev.Key() == tcell.KeyRune && (ev.Rune() == 'q' || ev.Rune() == 'Q') {
+			close()
+			return nil
+		}
+		return ev
+	})
+
+	lay = c.pushModalClamped(layout, 120, 40)
+	c.view.App.SetFocus(tv)
+	return lay, tv, layout
 }
 
 // maxDiffCells bounds the LCS table. The walk is quadratic in LINES, not in

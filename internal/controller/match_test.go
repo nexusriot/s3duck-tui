@@ -2,6 +2,9 @@ package controller
 
 import (
 	"testing"
+	"time"
+
+	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
 )
@@ -129,23 +132,24 @@ func TestMatcherRegex(t *testing.T) {
 
 func TestMatchKeySkipsFolderMarkers(t *testing.T) {
 	m := mustMatcher("logs")
-	if matchKey(m, "logs/") {
+	if matchKey(m, s3t.Object{Key: strptr("logs/")}) {
 		t.Error("folder markers must never match")
 	}
-	if matchKey(m, "") {
+	if matchKey(m, s3t.Object{Key: strptr("")}) || matchKey(m, s3t.Object{}) {
 		t.Error("empty key must never match")
 	}
-	if !matchKey(m, "logs/app.txt") {
+	if !matchKey(m, s3t.Object{Key: strptr("logs/app.txt")}) {
 		t.Error("a real key under the match should hit")
 	}
 }
 
 func TestMatchLabel(t *testing.T) {
 	cases := map[string]string{
-		"x":     "text",
-		"*.log": "glob",
-		"re:x":  "regex",
-		"re:[":  "bad pattern",
+		"x":              "text",
+		"*.log":          "glob",
+		"re:x":           "regex",
+		"re:[":           "bad pattern",
+		"*.log size:>1M": "glob, 1 condition",
 	}
 	for q, want := range cases {
 		if got := mustMatcher(q).matchLabel(); got != want {
@@ -176,6 +180,28 @@ func TestGlobMatchStarAgainstALiteralStar(t *testing.T) {
 	for _, c := range [][2]string{{"*", "*abc"}, {"a*", "a*b"}, {"*.log", "*x.log"}} {
 		if !globMatch(c[0], c[1]) {
 			t.Errorf("globMatch(%q, %q) = false, want true", c[0], c[1])
+		}
+	}
+}
+
+// The live filter's conditions read the attributes a listing row carries.
+func TestFilterConditionsOnAListing(t *testing.T) {
+	size := func(n int64) *int64 { return &n }
+	old := time.Now().Add(-100 * 24 * time.Hour)
+	objs := []*model.Object{
+		{Key: strptr("logs/"), Ot: model.Folder},
+		{Key: strptr("big.log"), Ot: model.File, Size: size(5 << 20), LastModified: &old, StorageClass: strptr("GLACIER")},
+		{Key: strptr("small.log"), Ot: model.File, Size: size(5), LastModified: &old},
+	}
+	for q, want := range map[string]string{
+		"size:>1M": "big.log", "class:!standard": "big.log", "type:dir": "logs/", "*.log age:>90d size:<1k": "small.log", "size:": "",
+	} {
+		got := ""
+		for _, o := range filterSortObjects(objs, q, sortName, false) {
+			got += *o.Key
+		}
+		if got != want {
+			t.Errorf("%q shows %q, want %q", q, got, want)
 		}
 	}
 }

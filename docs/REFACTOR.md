@@ -38,7 +38,7 @@ The refactor must preserve these, not disturb them:
 - The pure-function extraction (`planSync` — now `syncer.Plan` — `filterSortObjects`,
   `deleteConfirmText`, `transferBadge`, `planCopyParts`, `ParseRestoreStatus`)
   is disciplined and yields 247 real unit tests.
-- `listing.go`, `opresult.go`, `notify.go` and `guard.go` are the right size and
+- `listing.go`, `opresult.go` (since replaced by `internal/ops`), `notify.go` and `guard.go` are the right size and
   shape. **They are the template for everything below.**
 - The integration suite tests properties that genuinely require a live server.
 - CI already runs `go test -race`.
@@ -423,12 +423,11 @@ hard logic is still untested.
   atomic; it costs nothing.
 - **Read-only enforcement is 18 scattered `readOnlyBlocked` calls** in the
   controller. A new write path that forgets one silently bypasses the guard on a
-  production profile. In the target architecture this belongs in `ops`: a
-  read-only `Store` wrapper that rejects `Put`/`Delete`/`Copy`, so forgetting is
-  impossible rather than merely unlikely.
-- **The integration CI job does not run `-race`** (`ci.yml`, the "integration
-  tests" step) — and it is the one suite that actually exercises concurrent
-  transfer paths.
+  production profile. Done
+  since, one layer lower: `internal/model/guard.go` refuses writes in the S3
+  client itself, so no path can go round it.
+- ~~The integration CI job does not run `-race`~~ — done: `make test-integration`
+  runs it, locally and in CI.
 
 ## 6. What this refactor deliberately does not do
 
@@ -531,39 +530,24 @@ profile in `Pane.Conn`), not on nothing.
 
 ### What is still open
 
-- **Seven flows are converted; six still open-code the pipeline.**
-  `Download`, `Upload`, `Copy`/`Move`, `Sync` (one- and two-way, through
-  `internal/syncer`), `Archive`, `Batch` (bulk storage class, restore and
-  metadata/tag edits) and `Purge` are
-  `ops.Operation`s — `Archive` was written as one from the start, which is the
-  shape working as intended: it got the confirmation, the queue, Background,
-  Cancel and the failure ledger without adding a line of UI code. Still
-  open-coding what the Runner owns: `runCrossCopy` (264 lines),
-  `runBatchRename` (84), `runDelete` (77), `runUndo` (67) and
-  `runTrashRestore` (35), plus the small `runUndelete`. The pattern is established — each is a
-  `Describe`/`Run` pair plus a ten-line constructor — and `runUndo`,
-  `runBatchRename` and `runTrashRestore` are all a loop of `MoveKeys` over
-  explicit source→destination pairs: `ops.Copy` with per-item destinations and
-  a different label, so they should collapse into one op rather than grow
-  three types. `runCrossCopy` is the one that needs its own op: it streams
-  bytes between two endpoints rather than asking one server to copy. The
-  open-coded flows are also where the failure reporting is thinnest (no Retry
-  or Export on cross-profile copy or undo).
+- **Every long flow is an `ops.Operation`.** The last six went over together:
+  undo, batch rename and trash restore as one `ops.PairMove`, delete and
+  undelete as `ops.Delete` / `ops.Undelete`, and the cross-profile transfer as
+  `ops.CrossCopy`. `opresult.go` is gone with them.
 - **`ui/screens` holds one screen.** The browser and the profiles screen still
   share one `tview.List` (what `c.browsing` distinguishes); separating them
   needs a render path that can target a pane rather than always "the active
   one" — which would also fix the inactive-pane column-layout limitation.
-- **The read-only guard is still a few dozen scattered `readOnlyBlocked` calls** in the
-  controller, plus one inline check in `pickCrossDestination`
-  (`internal/controller/crossprofile.go`) — the one write whose guard is about
-  the *destination* profile rather than the open one. With `ops` in place it
-  now has a home: a read-only wrapper around the ports that rejects
-  `Put`/`Delete`/`Copy`, so forgetting one becomes impossible rather than
-  merely unlikely.
+- **The read-only guard has a floor.** The `readOnlyBlocked` calls in the
+  controller still give the friendly answer early, but a forgotten one no
+  longer writes anything: the S3 client of a read-only profile refuses every
+  operation that is not on a list of reads (`internal/model/guard.go`). It sits
+  in the client rather than in a wrapper around the `ops` ports, so it also
+  covers the flows that call the model directly.
 - **`progressReader.Read` is still non-atomic** (`internal/model/model.go`),
   unlike its `progressWriterAt` sibling. Reviewed in 0.10.2 and left: one
   goroutine reads a given reader (the uploader takes a part at a time), so
   this is a consistency wart rather than a race.
-- **The integration CI job still does not run `-race`.**
+- ~~The integration CI job does not run `-race`~~ — it does now.
 
 See the "Architecture refactor (#19)" change on `main` for the diffs.

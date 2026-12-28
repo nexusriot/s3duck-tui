@@ -150,6 +150,9 @@ func TransferRow(jv jobs.View, elapsed time.Duration) (primary, secondary string
 	if jv.Status == jobs.Running {
 		rate = flows.ByteRateETA(jv.Done, jv.Total, elapsed)
 	}
+	if jv.Note != "" {
+		rate = jv.Note
+	}
 	secondary = fmt.Sprintf("%d/%d obj • %s / %s (%.0f%%) • %s",
 		jv.DoneCount, jv.Count,
 		widgets.HumanizeBytes(jv.Done), widgets.HumanizeBytes(jv.Total), pct, rate)

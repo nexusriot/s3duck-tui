@@ -2,12 +2,9 @@ package model
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,10 +15,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	s3m "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
@@ -49,7 +44,7 @@ var ErrTruncatedListing = errors.New("the server reported more results but sent 
 // after: truncated, with a next token that is missing or repeats the previous
 // page's (prevNext).
 func truncatedWithoutToken(out *s3.ListObjectsV2Output, prevNext string) bool {
-	if out == nil || !out.IsTruncated {
+	if out == nil || !aws.ToBool(out.IsTruncated) {
 		return false
 	}
 	next := aws.ToString(out.NextContinuationToken)
@@ -73,6 +68,11 @@ type UploadTarget struct {
 }
 
 type Config struct {
+	// Name is the profile's, and UploadState the directory where unfinished
+	// uploads are recorded; without it none is kept. See mpu.go.
+	Name        string
+	UploadState string
+
 	Url       string
 	Region    *string
 	AccessKey string
@@ -92,6 +92,29 @@ type Config struct {
 	Anonymous bool
 	// PublicBuckets is the bucket list an anonymous profile shows.
 	PublicBuckets []string
+	// Credentials, when set, supplies the keys instead of AccessKey and
+	// SecretKey: a secret command, say. It is cached until what it returned
+	// expires. AWSProfile and Anonymous win over it.
+	Credentials aws.CredentialsProvider
+	// CredentialsLabel describes Credentials for CredentialSource.
+	CredentialsLabel string
+
+	// Proxy is a proxy URL, ProxyNone, or "" for the environment's.
+	Proxy string
+	// CABundle is a PEM file trusted in addition to the system's CAs.
+	CABundle string
+	// Addressing is one of the Addressing constants; "" is auto.
+	Addressing string
+	// RequestPayer accepts the charges of requester-pays buckets.
+	RequestPayer bool
+	// DualStack and Accelerate pick AWS's IPv6 and edge endpoints.
+	DualStack  bool
+	Accelerate bool
+
+	// ReadOnly refuses every request that would change something. See
+	// refuseWrites.
+	ReadOnly bool
+
 	// Write holds the per-profile decisions for every object this app creates
 	// (content type, encryption, checksums). See WriteOptions.
 	Write WriteOptions
@@ -199,47 +222,17 @@ type Object struct {
 type Model struct {
 	Config     *aws.Config
 	Client     *s3.Client
-	Downloader *s3m.Downloader
+	Downloader *downloader
 	Cf         *Config
 	Limiter    *rateLimiter
 
-	// regions caches each bucket's region as GetBucketLocation reported it,
-	// and pinned is the region the current client was built for by
-	// RefreshClient ("" until the first entry): re-entering a bucket, or
-	// walking back and forth between two in one region, then costs no
-	// request and no client rebuild. Pointer-held so Model stays copyable.
-	regions *regionCache
-}
+	// pool holds a client per region (see clients.go); Client and Downloader
+	// are the profile's own region's.
+	pool *clientPool
 
-type regionCache struct {
-	mu     sync.Mutex
-	byName map[string]string
-	pinned string
-}
-
-// cachedRegion returns the region RefreshClient or an earlier lookup recorded
-// for the bucket, without a request.
-func (m *Model) cachedRegion(bucket string) (string, bool) {
-	rc := m.regionCache()
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	r, ok := rc.byName[bucket]
-	return r, ok && r != ""
-}
-
-// rememberRegion records a bucket's region for cachedRegion and RefreshClient.
-func (m *Model) rememberRegion(bucket, region string) {
-	rc := m.regionCache()
-	rc.mu.Lock()
-	rc.byName[bucket] = region
-	rc.mu.Unlock()
-}
-
-func (m *Model) regionCache() *regionCache {
-	if m.regions == nil {
-		m.regions = &regionCache{byName: map[string]string{}}
-	}
-	return m.regions
+	// noConditionalWrites is set once the endpoint has refused If-None-Match
+	// (see create.go).
+	noConditionalWrites atomic.Bool
 }
 
 type progressReader struct {
@@ -285,87 +278,6 @@ func (pwa *progressWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// uploadMaxAttempts is the total number of tries (1 initial + 2 retries) the
-// uploader makes per part before giving up.
-const uploadMaxAttempts = 3
-
-// uploadRetryer is the retry policy for uploads. Uploads previously ran with
-// aws.NopRetryer{}, so a single transient network error failed the whole
-// transfer — painful for a multi-file upload and worse for a sync run pushing
-// hundreds of objects. The SDK's standard retryer backs off on throttling and
-// transient 5xx/connection errors; retries are safe here because the uploader
-// buffers each part of a non-seekable body before sending it, so a retry
-// resends the buffered part rather than re-reading a consumed stream.
-func uploadRetryer() aws.Retryer {
-	return retry.NewStandard(func(o *retry.StandardOptions) {
-		o.MaxAttempts = uploadMaxAttempts
-	})
-}
-
-// newUploader builds the shared multipart uploader used by every upload path
-// (UploadFile, and through it UploadTargets; CrossCopy), so they can't drift
-// on part size or retry policy. size is the body's length, or <= 0 if unknown.
-//
-// It leaves a failed upload's parts in place (LeavePartsOnError): the SDK's own
-// cleanup sends AbortMultipartUpload on the upload's context, which is
-// already dead when the failure IS a cancel — so a cancelled upload left its
-// parts on the server, billed, forever. uploadObject aborts on a detached
-// context instead. Use it rather than calling Upload on this directly.
-func newUploader(client *s3.Client, size int64) *s3m.Uploader {
-	return s3m.NewUploader(client, func(u *s3m.Uploader) {
-		u.PartSize = uploadPartSize(size)
-		u.LeavePartsOnError = true
-		u.ClientOptions = append(u.ClientOptions, func(o *s3.Options) {
-			o.Retryer = uploadRetryer()
-		})
-	})
-}
-
-// uploadObject runs an upload through newUploader and, when a multipart upload
-// fails or is cancelled after it started, aborts it so its parts do not stay
-// behind. The abort gets its own short deadline, detached from ctx — the same
-// rule abortMultipart follows for copies.
-func uploadObject(ctx context.Context, client *s3.Client, up *s3m.Uploader, in *s3.PutObjectInput) error {
-	_, err := up.Upload(ctx, in)
-	var failure s3m.MultiUploadFailure
-	if err != nil && errors.As(err, &failure) && failure.UploadID() != "" {
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
-		defer cancel()
-		_, _ = client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
-			Bucket:   in.Bucket,
-			Key:      in.Key,
-			UploadId: aws.String(failure.UploadID()),
-		})
-	}
-	return err
-}
-
-// uploadPartSize picks a part size that fits size into S3's 10 000-part limit.
-//
-// The SDK grows the part size itself only for a seekable body, and every body
-// here is a progressReader, which is not one. At a fixed 5 MiB, anything over
-// 10 000 × 5 MiB (48.8 GiB) ran to the last part and then failed with
-// "exceeded total allowed configured MaxUploadParts", throwing the whole
-// transfer away.
-func uploadPartSize(size int64) int64 {
-	const mib = 1 << 20
-	ps := s3m.MinUploadPartSize
-	if size <= 0 {
-		return ps
-	}
-	if need := (size + int64(s3m.MaxUploadParts) - 1) / int64(s3m.MaxUploadParts); need > ps {
-		ps = (need + mib - 1) / mib * mib
-	}
-	return ps
-}
-
-func GetDownloader(client *s3.Client) *s3m.Downloader {
-	d := s3m.NewDownloader(client, func(d *s3m.Downloader) {
-		d.BufferProvider = s3m.NewPooledBufferedWriterReadFromProvider(5 * 1024 * 1024)
-	})
-	return d
-}
-
 func NewConfig(url string, region *string, accKey string, secKey string, sessionToken string, ssl bool, maxBytesPerSec int64) Config {
 	return Config{
 		Url:            url,
@@ -379,84 +291,6 @@ func NewConfig(url string, region *string, accKey string, secKey string, session
 	}
 }
 
-// GetConfig  ...
-func GetConfig(cf Config, update bool) (aws.Config, error) {
-	customResolver := aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
-		var endpoint aws.Endpoint
-		if cf.Region != nil {
-			endpoint = aws.Endpoint{
-				URL:               cf.Url,
-				SigningRegion:     *cf.Region,
-				HostnameImmutable: true,
-			}
-		} else {
-			endpoint = aws.Endpoint{
-				URL:               cf.Url,
-				HostnameImmutable: true,
-			}
-		}
-		return endpoint, nil
-	})
-
-	var opts []optsFunc
-	if update && strings.Contains(cf.Url, "amazonaws.com") {
-		opts = []optsFunc{config.WithRegion(*cf.Region)}
-	} else {
-		opts = []optsFunc{config.WithEndpointResolverWithOptions(customResolver)}
-	}
-
-	// Static keys suit a long-lived MinIO key; anything temporary wants the
-	// SDK's own resolution chain, which runs the SSO flow, assumes the role or
-	// invokes credential_process — and re-resolves when what it handed out
-	// expires. Naming a shared-config profile stores no key material here.
-	switch {
-	case cf.Anonymous:
-		// The SDK's documented way to send unsigned requests; it also stops
-		// LoadDefaultConfig resolving (and failing on) a credential chain.
-		opts = append(opts, config.WithCredentialsProvider(aws.AnonymousCredentials{}))
-	case cf.AWSProfile != "":
-		opts = append(opts, config.WithSharedConfigProfile(cf.AWSProfile))
-	default:
-		opts = append(opts, config.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cf.AccessKey, cf.SecretKey, cf.SessionToken)))
-	}
-
-	// Timeouts are per phase, NOT http.Client.Timeout: that one spans the whole
-	// exchange including the body, so a 5 MiB part on a link slower than
-	// ~1.4 Mbit/s would be killed mid-transfer (and the bandwidth throttle could
-	// trigger it on any link). Hung connections are still bounded — dial, TLS
-	// and first-response-byte each get their own deadline — while a healthy
-	// transfer may take as long as it takes.
-	timeoutClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: !cf.SSl},
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-		},
-	}
-	opts = append(opts, config.WithHTTPClient(timeoutClient))
-
-	cfg, err := config.LoadDefaultConfig(context.TODO(), opts...)
-	if err != nil {
-		return cfg, err
-	}
-	// A delegating profile that resolves to nothing would be worth catching
-	// here, while the message can still name the profile. This check is only
-	// a backstop, though: the pinned SDK (config v1.18.8) does not leave
-	// Credentials nil for such a profile — it falls back to its default chain,
-	// ending at EC2 IMDS — so the usual symptom is still an opaque credential
-	// error on the first request. Catching it properly means retrieving once
-	// at open, which would run SSO / credential_process / STS right there.
-	if cf.AWSProfile != "" && cfg.Credentials == nil {
-		return cfg, fmt.Errorf("aws profile %q resolved no credentials", cf.AWSProfile)
-	}
-	return cfg, nil
-}
-
 // CredentialSource describes where this connection's credentials come from,
 // for the profile details pane.
 func (c Config) CredentialSource() string {
@@ -466,6 +300,9 @@ func (c Config) CredentialSource() string {
 	if c.AWSProfile != "" {
 		return "aws profile " + c.AWSProfile + " (SDK-resolved, auto-refreshing)"
 	}
+	if c.Credentials != nil {
+		return c.CredentialsLabel
+	}
 	if c.SessionToken != "" {
 		return "static keys + session token (expires, no refresh)"
 	}
@@ -473,7 +310,7 @@ func (c Config) CredentialSource() string {
 }
 
 func NewModel(cf Config) (*Model, error) {
-	cfg, err := GetConfig(cf, false)
+	cfg, err := GetConfig(cf)
 	if err != nil {
 		// Swallowing this used to hand back a zero-value client whose every
 		// call failed with unrelated-looking auth errors; a malformed
@@ -481,82 +318,15 @@ func NewModel(cf Config) (*Model, error) {
 		return nil, fmt.Errorf("building AWS config: %w", err)
 	}
 
-	client := s3.NewFromConfig(cfg)
-
 	m := Model{
-		Config:     &cfg,
-		Client:     client,
-		Downloader: GetDownloader(client),
-		Cf:         &cf,
-		Limiter:    newRateLimiter(cf.MaxBytesPerSec),
+		Config:  &cfg,
+		Cf:      &cf,
+		Limiter: newRateLimiter(cf.MaxBytesPerSec),
+		pool:    newClientPool(cfg, cf),
 	}
+	home := m.pool.forRegion(cfg.Region)
+	m.Client, m.Downloader = home.api, home.downloader
 	return &m, nil
-}
-
-// RefreshClient re-pins the client to the bucket's actual region. It runs on
-// every endpoint: for an amazonaws.com URL the rebuilt client uses the SDK's
-// regional endpoint, and for a custom endpoint the URL stays but the signing
-// region becomes the one GetBucketLocation reported. On any failure it
-// leaves the existing client and region untouched and reports the error:
-// mutating them on a failed lookup used to pin every later call — and even
-// CreateBucket — to a wrong us-east-1 default, turning one denied
-// s3:GetBucketLocation into a stream of baffling redirect errors.
-//
-// A bucket's region is looked up once per Model and cached; when it matches
-// the region the client is already pinned to, nothing is rebuilt. A rebuild
-// keeps the existing HTTP client (its pooled connections) and credentials
-// provider (its cache — an assume-role or SSO profile would otherwise go back
-// to STS on every bucket entry); only the region and endpoint change.
-func (m *Model) RefreshClient(bucket *string) error {
-	rc := m.regionCache()
-	name := aws.ToString(bucket)
-	rc.mu.Lock()
-	cached, known := rc.byName[name]
-	rc.mu.Unlock()
-
-	var region *string
-	if known {
-		region = aws.String(cached)
-	} else {
-		var err error
-		if m.Cf.Anonymous {
-			region, err = m.bucketRegionUnsigned(bucket)
-		} else {
-			region, err = m.GetBucketLocation(bucket)
-		}
-		if err != nil {
-			return fmt.Errorf("resolving region of %s: %w", name, err)
-		}
-		rc.mu.Lock()
-		rc.byName[name] = aws.ToString(region)
-		rc.mu.Unlock()
-	}
-
-	rc.mu.Lock()
-	same := rc.pinned != "" && rc.pinned == aws.ToString(region)
-	rc.mu.Unlock()
-	if same {
-		return nil
-	}
-
-	cf := *m.Cf
-	cf.Region = region
-	cfg, err := GetConfig(cf, true)
-	if err != nil {
-		return fmt.Errorf("rebuilding client for region %s: %w", aws.ToString(region), err)
-	}
-	if m.Config != nil {
-		cfg.HTTPClient = m.Config.HTTPClient
-		cfg.Credentials = m.Config.Credentials
-	}
-
-	m.Cf.Region = region
-	m.Client = s3.NewFromConfig(cfg)
-	m.Downloader = GetDownloader(m.Client)
-	rc.mu.Lock()
-	rc.pinned = aws.ToString(region)
-	rc.mu.Unlock()
-	return nil
 }
 
 // ListObjectsStream lists every object under key recursively (no delimiter),
@@ -581,7 +351,7 @@ func (m *Model) ListObjectsStream(ctx context.Context, key string, bucket *Objec
 
 	total := 0
 	prevNext := ""
-	paginator := s3.NewListObjectsV2Paginator(m.Client, input)
+	paginator := s3.NewListObjectsV2Paginator(m.api(ctx, *bucket.Key), input)
 	for paginator.HasMorePages() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -620,37 +390,6 @@ func (m *Model) ListObjects(ctx context.Context, key string, bucket *Object) ([]
 		return nil, err
 	}
 	return objects, nil
-}
-
-func (m *Model) GetBucketLocation(name *string) (*string, error) {
-	bl, err := m.Client.GetBucketLocation(
-		context.TODO(),
-		&s3.GetBucketLocationInput{
-			Bucket: name,
-		},
-	)
-	if err != nil || bl == nil {
-		// No plausible default here: guessing us-east-1 on a failed lookup is
-		// what used to poison the client region. Callers decide what to do.
-		return nil, err
-	}
-	loc := normalizeBucketLocation(string(bl.LocationConstraint))
-	return &loc, nil
-}
-
-// bucketRegionUnsigned finds a bucket's region without GetBucketLocation,
-// which needs s3:GetBucketLocation and so is refused to every anonymous
-// caller — even on a public bucket. HEAD on the bucket answers with an
-// x-amz-bucket-region header whatever the access decision, which is what the
-// SDK's GetBucketRegion reads.
-func (m *Model) bucketRegionUnsigned(bucket *string) (*string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	region, err := s3m.GetBucketRegion(ctx, m.Client, aws.ToString(bucket))
-	if err != nil {
-		return nil, err
-	}
-	return &region, nil
 }
 
 // normalizeBucketLocation maps GetBucketLocation's constraint values onto real
@@ -708,7 +447,7 @@ func (m *Model) ListStream(ctx context.Context, path string, bucket *Object, onP
 
 	total := 0
 	prevNext := ""
-	paginator := s3.NewListObjectsV2Paginator(m.Client, input)
+	paginator := s3.NewListObjectsV2Paginator(m.api(ctx, *bucket.Key), input)
 
 	for paginator.HasMorePages() {
 		if err := ctx.Err(); err != nil {
@@ -759,7 +498,7 @@ func (m *Model) ListStream(ctx context.Context, path string, bucket *Object, onP
 			}
 			appKey := fields[len(fields)-1]
 			ts := strings.Trim(aws.ToString(o.ETag), "\"")
-			size := o.Size
+			size := aws.ToInt64(o.Size)
 
 			var sc *string
 			if o.StorageClass != "" {
@@ -866,10 +605,10 @@ func (m *Model) HasPrefix(ctx context.Context, bucket *Object, prefix string) (b
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	out, err := m.Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+	out, err := m.api(ctx, *bucket.Key).ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(*bucket.Key),
 		Prefix:  aws.String(prefix),
-		MaxKeys: 1,
+		MaxKeys: aws.Int32(1),
 	})
 	if err != nil {
 		return false, err
@@ -951,11 +690,11 @@ func (m *Model) deleteObjectIDs(ctx context.Context, bucket *Object, objectIds [
 			end = len(objectIds)
 		}
 
-		out, err := m.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		out, err := m.api(ctx, *bucket.Key).DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(*bucket.Key),
 			Delete: &s3t.Delete{
 				Objects: objectIds[i:end],
-				Quiet:   true,
+				Quiet:   aws.Bool(true),
 			},
 		})
 		if err != nil {
@@ -1023,8 +762,11 @@ func (m *Model) EmptyBucket(ctx context.Context, bucket *Object) error {
 func (m *Model) DeleteBucket(name *string) error {
 	// No logging here: stdout/stderr writes corrupt the tview display. The
 	// error is returned and surfaced by the controller's delete report.
-	_, err := m.Client.DeleteBucket(context.TODO(), &s3.DeleteBucketInput{
+	_, err := m.api(context.TODO(), *name).DeleteBucket(context.TODO(), &s3.DeleteBucketInput{
 		Bucket: aws.String(*name)})
+	if err == nil && m.pool != nil {
+		m.pool.forget(*name) // the name may come back in another region
+	}
 	return err
 }
 
@@ -1043,7 +785,7 @@ func (m *Model) ListMultipartUploads(bucket *Object) ([]MultipartUpload, error) 
 	if bucket == nil || bucket.Key == nil {
 		return nil, fmt.Errorf("bucket is nil")
 	}
-	out, err := m.Client.ListMultipartUploads(context.TODO(), &s3.ListMultipartUploadsInput{
+	out, err := m.api(context.TODO(), *bucket.Key).ListMultipartUploads(context.TODO(), &s3.ListMultipartUploadsInput{
 		Bucket:       aws.String(*bucket.Key),
 		EncodingType: s3t.EncodingTypeUrl,
 	})
@@ -1067,16 +809,31 @@ func (m *Model) AbortMultipartUpload(bucket *Object, key, uploadID string) error
 	if bucket == nil || bucket.Key == nil {
 		return fmt.Errorf("bucket is nil")
 	}
-	_, err := m.Client.AbortMultipartUpload(context.TODO(), &s3.AbortMultipartUploadInput{
+	_, err := m.api(context.TODO(), *bucket.Key).AbortMultipartUpload(context.TODO(), &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(*bucket.Key),
 		Key:      aws.String(key),
 		UploadId: aws.String(uploadID),
 	})
+	if err == nil || isNoSuchUpload(err) {
+		m.forgetUpload(uploadID)
+	}
 	return err
 }
 
-func (m *Model) CreateBucket(name *string, public bool) error {
-	region := aws.ToString(m.Cf.Region)
+// CreateBucket creates a bucket in region, or in the profile's own region
+// when region is "".
+func (m *Model) CreateBucket(name *string, region string, public bool) error {
+	region = strings.TrimSpace(region)
+	if region == "" {
+		region = aws.ToString(m.Cf.Region)
+		if IsAWSEndpoint(m.Cf.Url) {
+			region = m.Region()
+		}
+	}
+	client := m.Client
+	if m.pool != nil {
+		client = m.pool.forRegion(region).api
+	}
 
 	input := &s3.CreateBucketInput{
 		Bucket: aws.String(*name),
@@ -1090,10 +847,11 @@ func (m *Model) CreateBucket(name *string, public bool) error {
 		}
 	}
 
-	_, err := m.Client.CreateBucket(context.TODO(), input)
+	_, err := client.CreateBucket(context.TODO(), input)
 	if err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
 	}
+	m.rememberRegion(*name, region)
 	if public {
 		err = m.MakeBucketPublic(*name)
 		if err != nil {
@@ -1112,7 +870,7 @@ func (m *Model) CreateFolder(name *string, bucket *Object) error {
 	// profile that encrypts everything must encrypt this too, or a bucket
 	// policy requiring SSE rejects the marker and folder creation fails.
 	m.writeOpts().applyPut(in, "")
-	_, err := m.Client.PutObject(context.TODO(), in)
+	_, err := m.api(context.TODO(), *bucket.Key).PutObject(context.TODO(), in)
 	return err
 }
 
@@ -1249,7 +1007,7 @@ func (m *Model) putMarker(ctx context.Context, bucket *Object, key string) error
 		Body:   strings.NewReader(""),
 	}
 	m.writeOpts().applyPut(in, "")
-	_, err := m.Client.PutObject(ctx, in)
+	_, err := m.api(ctx, *bucket.Key).PutObject(ctx, in)
 	return err
 }
 
@@ -1332,7 +1090,7 @@ func (m *Model) MakeBucketPublic(bucketName string) error {
 		}]
 	}`, bucketName)
 
-	_, err := m.Client.PutBucketPolicy(context.TODO(), &s3.PutBucketPolicyInput{
+	_, err := m.api(context.TODO(), bucketName).PutBucketPolicy(context.TODO(), &s3.PutBucketPolicyInput{
 		Bucket: aws.String(bucketName),
 		Policy: aws.String(policy),
 	})
@@ -1363,10 +1121,10 @@ func (m *Model) ResolveDownloadObjects(ctx context.Context, key string, isFolder
 			}
 			out = append(out, DownloadTarget{
 				Key:  *obj.Key,
-				Size: obj.Size,
+				Size: aws.ToInt64(obj.Size),
 				ETag: strings.Trim(aws.ToString(obj.ETag), `"`),
 			})
-			total += obj.Size
+			total += aws.ToInt64(obj.Size)
 		}
 		return out, total, nil
 	}
@@ -1465,7 +1223,7 @@ func (m *Model) DownloadTarget(
 		ctx:     ctx,
 	}
 
-	n, err := m.Downloader.Download(ctx, writerAt, &s3.GetObjectInput{
+	n, err := m.downloader(ctx, *bucket).Download(ctx, writerAt, &s3.GetObjectInput{
 		Bucket: bucket,
 		Key:    aws.String(t.Key),
 	})
@@ -1541,7 +1299,16 @@ func (m *Model) PresignGetURL(bucket *Object, key string, ttl time.Duration) (st
 		ttl = PresignMaxTTL
 	}
 
-	ps := s3.NewPresignClient(m.Client)
+	anonymous := m.Cf != nil && m.Cf.Anonymous
+	var presign []func(*s3.PresignOptions)
+	if anonymous {
+		// The SDK refuses to presign without credentials. The stand-ins only
+		// ever sign the query string, which is dropped below.
+		presign = append(presign, s3.WithPresignClientFromClientOptions(func(o *s3.Options) {
+			o.Credentials = credentials.NewStaticCredentialsProvider("anonymous", "anonymous", "")
+		}))
+	}
+	ps := s3.NewPresignClient(m.api(context.TODO(), *bucket.Key), presign...)
 	req, err := ps.PresignGetObject(context.TODO(), &s3.GetObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
@@ -1549,10 +1316,8 @@ func (m *Model) PresignGetURL(bucket *Object, key string, ttl time.Duration) (st
 	if err != nil {
 		return "", err
 	}
-	if m.Cf != nil && m.Cf.Anonymous {
-		// Unsigned, the presigner still appends X-Amz-Expires, which grants
-		// nothing and suggests a deadline that does not exist. What an
-		// anonymous profile can hand out is the object's plain URL.
+	if anonymous {
+		// What an anonymous profile can hand out is the object's plain URL.
 		return stripQuery(req.URL)
 	}
 	return req.URL, nil
@@ -1596,7 +1361,7 @@ func (m *Model) PresignPutURL(bucket *Object, key string, ttl time.Duration) (st
 	if ttl > PresignMaxTTL {
 		ttl = PresignMaxTTL
 	}
-	ps := s3.NewPresignClient(m.Client)
+	ps := s3.NewPresignClient(m.api(context.TODO(), *bucket.Key))
 	req, err := ps.PresignPutObject(context.TODO(), &s3.PutObjectInput{
 		Bucket: aws.String(*bucket.Key),
 		Key:    aws.String(key),
@@ -1715,11 +1480,9 @@ func (m *Model) CopyObjectSized(ctx context.Context, srcBucket, dstBucket *Objec
 // is true it recursively copies every object under srcKey/ into dstKey/. Returns
 // the number of objects copied.
 //
-// Cross-bucket copy uses the server-side CopyObject and therefore assumes both
-// buckets are reachable through the currently configured endpoint (always true
-// for a single S3-compatible endpoint such as MinIO/Ceph, and for same-region
-// AWS buckets). Copying between AWS buckets in different regions is not handled
-// here.
+// Cross-bucket copy uses the server-side CopyObject, sent to the destination
+// bucket's region with the source named in CopySource: S3 does the
+// cross-region read itself.
 // skip, when non-nil, names destination keys the user chose to keep: those
 // objects are not written. A skipped destination also leaves its source in
 // place on a move, because copyKeysTracked reports only what it actually
@@ -1732,7 +1495,7 @@ func (m *Model) CopyKeys(
 	skip map[string]bool,
 	progressCb func(done, total int, key string),
 ) (int, error) {
-	copied, err := m.copyKeysTracked(ctx, srcBucket, dstBucket, srcKey, dstKey, isFolder, skip, progressCb)
+	copied, err := m.copyKeysTracked(ctx, srcBucket, dstBucket, srcKey, dstKey, isFolder, inSet(skip), progressCb)
 	return len(copied), err
 }
 
@@ -1745,7 +1508,7 @@ func (m *Model) copyKeysTracked(
 	srcBucket, dstBucket *Object,
 	srcKey, dstKey string,
 	isFolder bool,
-	skip map[string]bool,
+	skip func(dstKey string) bool,
 	progressCb func(done, total int, key string),
 ) ([]string, error) {
 	if srcBucket == nil || srcBucket.Key == nil || dstBucket == nil || dstBucket.Key == nil {
@@ -1753,7 +1516,7 @@ func (m *Model) copyKeysTracked(
 	}
 
 	if !isFolder {
-		if skip[dstKey] {
+		if skip(dstKey) {
 			return nil, nil
 		}
 		if err := m.CopyObject(ctx, srcBucket, dstBucket, srcKey, dstKey); err != nil {
@@ -1803,7 +1566,7 @@ func (m *Model) copyKeysTracked(
 			break
 		}
 		newKey := remapKey(src, dst, *o.Key)
-		if skip[newKey] {
+		if skip(newKey) {
 			continue
 		}
 		sem <- struct{}{}
@@ -1826,7 +1589,7 @@ func (m *Model) copyKeysTracked(
 			if progressCb != nil {
 				progressCb(len(copied), total, newKey)
 			}
-		}(*o.Key, o.Size, newKey)
+		}(*o.Key, aws.ToInt64(o.Size), newKey)
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -1851,6 +1614,37 @@ func (m *Model) MoveKeys(
 	srcKey, dstKey string,
 	isFolder bool,
 	skip map[string]bool,
+	progressCb func(done, total int, key string),
+) (int, error) {
+	return m.moveKeys(ctx, srcBucket, dstBucket, srcKey, dstKey, isFolder, inSet(skip), progressCb)
+}
+
+// MoveKeysOnly is a folder MoveKeys restricted to the objects whose
+// destination key is in only: anything else under the source stays where it
+// is. It is what an undo uses, to bring back what a move wrote and not what
+// was in the folder before or since.
+func (m *Model) MoveKeysOnly(
+	ctx context.Context,
+	srcBucket, dstBucket *Object,
+	srcKey, dstKey string,
+	only map[string]bool,
+	progressCb func(done, total int, key string),
+) (int, error) {
+	return m.moveKeys(ctx, srcBucket, dstBucket, srcKey, dstKey, true,
+		func(k string) bool { return !only[k] }, progressCb)
+}
+
+// inSet is a skip set as the predicate the copy asks.
+func inSet(set map[string]bool) func(string) bool {
+	return func(k string) bool { return set[k] }
+}
+
+func (m *Model) moveKeys(
+	ctx context.Context,
+	srcBucket, dstBucket *Object,
+	srcKey, dstKey string,
+	isFolder bool,
+	skip func(dstKey string) bool,
 	progressCb func(done, total int, key string),
 ) (int, error) {
 	copied, copyErr := m.copyKeysTracked(ctx, srcBucket, dstBucket, srcKey, dstKey, isFolder, skip, progressCb)
@@ -2048,7 +1842,7 @@ func (m *Model) fetchPartial(ctx context.Context, t DownloadTarget, bucket, etag
 	if have > 0 {
 		in.Range = aws.String(fmt.Sprintf("bytes=%d-", have))
 	}
-	n, err := m.Downloader.Download(ctx, writer, in)
+	n, err := m.downloader(ctx, bucket).Download(ctx, writer, in)
 	closeErr := fp.Close()
 	st := resumeState{Bucket: bucket, Key: t.Key, ETag: etag, Size: t.Size, Have: cov.prefix(have)}
 

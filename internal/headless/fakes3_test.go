@@ -1,6 +1,7 @@
 package headless
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/xml"
@@ -248,8 +249,17 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", etag(data))
 		w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Header().Set("Content-Type", "application/octet-stream")
+		if m := r.Header.Get("If-Match"); m != "" && m != etag(data) {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))
+			return
+		}
+		if rng := r.Header.Get("Range"); rng != "" && r.Method == http.MethodGet {
+			http.ServeContent(w, r, "", modTime, bytes.NewReader(data))
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(data)
 		}
@@ -281,4 +291,12 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, fmt.Sprintf("fake S3 does not do %s %s", r.Method, r.URL), http.StatusNotImplemented)
 	}
+}
+
+// hangingServer answers nothing until release is closed.
+func hangingServer(t *testing.T, release chan struct{}) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }

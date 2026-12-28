@@ -147,8 +147,13 @@ func (c *Controller) scanAndPurge(bucket *model.Object, targets []purgeTarget, m
 			}
 			planned = append(planned, planPurgeRefs(t, refs, mode)...)
 		}
+		warning := lockWarning(ctx, mdl, bucket, planned)
+		cancelled := ctx.Err() != nil // the deferred cancel runs before the UI does
 		c.shell.Do(func() {
 			wait.Close()
+			if cancelled {
+				return
+			}
 			if len(planned) == 0 {
 				what := "no versions"
 				if mode == model.PurgeNoncurrent {
@@ -159,7 +164,7 @@ func (c *Controller) scanAndPurge(bucket *model.Object, targets []purgeTarget, m
 			}
 			c.runner().Start(&ops.Purge{
 				Bucket: bucket, Refs: planned, Mode: mode,
-				What: purgeWhat(targets), Deleter: mdl,
+				What: purgeWhat(targets), Deleter: mdl, Warning: warning,
 			})
 		})
 	}()

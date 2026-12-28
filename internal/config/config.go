@@ -63,15 +63,40 @@ type Config struct {
 	// can never be. Empty means "use the keys above".
 	AWSProfile string `json:"aws_profile,omitempty"`
 
+	// SecretCmd is a command whose output is the secret key, or a JSON object
+	// with access_key, secret_key, session_token and expires. It is run, without
+	// a shell, when the profile first needs its keys, and again when they are
+	// about to expire. SecretStore "keyring" keeps the secret key in the
+	// operating system's credential store under the profile's name. With
+	// either, SecretKey above is empty.
+	SecretCmd   string `json:"secret_cmd,omitempty"`
+	SecretStore string `json:"secret_store,omitempty"`
+
+	// Proxy is a proxy URL, or "none"; empty uses HTTPS_PROXY and friends.
+	Proxy string `json:"proxy,omitempty"`
+	// CABundle is a PEM file trusted in addition to the system's CAs.
+	// IgnoreSsl still wins over it.
+	CABundle string `json:"ca_bundle,omitempty"`
+	// Addressing is "path" or "virtual"; empty is path-style on a custom
+	// endpoint and virtual-hosted on AWS.
+	Addressing string `json:"addressing,omitempty"`
+	// RequestPayer accepts the charges of requester-pays buckets.
+	RequestPayer bool `json:"request_payer,omitempty"`
+	// DualStack and Accelerate choose AWS's IPv6 and edge endpoints.
+	DualStack  bool `json:"dualstack,omitempty"`
+	Accelerate bool `json:"accelerate,omitempty"`
+
 	// Anonymous sends every request unsigned, for public buckets (open
 	// datasets): the keys above and AWSProfile are ignored. S3 has no
 	// anonymous bucket listing, so PublicBuckets is the bucket list shown.
 	Anonymous     bool     `json:"anonymous,omitempty"`
 	PublicBuckets []string `json:"public_buckets,omitempty"`
 
-	// ReadOnly blocks every mutating operation for this profile: the guard is
-	// in the controller, so a production profile can be browsed, searched and
-	// downloaded from but not written to or deleted from by accident.
+	// ReadOnly blocks every mutating operation for this profile: refused up
+	// front by the controller and the headless commands, and by the S3 client
+	// itself (model.ErrReadOnly) if one of them forgets. A production profile
+	// can be browsed, searched and downloaded from but not written to or
+	// deleted from by accident.
 	ReadOnly bool `json:"read_only,omitempty"`
 
 	// NoMimeDetect switches off Content-Type derivation on upload for buckets
@@ -102,6 +127,9 @@ type Config struct {
 	LastBucket string `json:"last_bucket,omitempty"`
 	LastPrefix string `json:"last_prefix,omitempty"`
 }
+
+// SecretStoreKeyring is the SecretStore value for the OS credential store.
+const SecretStoreKeyring = "keyring"
 
 // DefaultTrashPrefix is where safe-delete moves objects when the profile does
 // not name a prefix of its own. The leading dot keeps it out of the way of

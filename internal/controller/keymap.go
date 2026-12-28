@@ -74,6 +74,8 @@ const (
 	actBucketConfig   actionID = "bucket-config"
 	actAbortUploads   actionID = "abort-uploads"
 	actQuit           actionID = "quit"
+	actAccess         actionID = "object-acl"
+	actLock           actionID = "object-lock"
 	actMarkPattern    actionID = "mark-pattern"
 	actUnmarkPattern  actionID = "unmark-pattern"
 	actInvertMarks    actionID = "invert-marks"
@@ -110,10 +112,10 @@ func defaultBindings() []defaultBinding {
 		{actToggleSelect, "Space", false, "mark / unmark"},
 		{actSelectAll, "Ctrl+S", false, "mark everything visible"},
 		{actClearSelection, "Ctrl+X", false, "clear the marks"},
-		{actMarkPattern, "+", false, "mark by pattern (text, *.glob, re:regex)"},
+		{actMarkPattern, "+", false, "mark by pattern (text, *.glob, re:regex, size:>1G …)"},
 		{actUnmarkPattern, "-", false, "unmark by pattern"},
 		{actInvertMarks, "*", false, "invert the marks"},
-		{actFilter, "/", false, "filter the listing (text, *.glob, re:regex)"},
+		{actFilter, "/", false, "filter the listing (text, *.glob, re:regex, size:>1G …)"},
 		{actCancelListing, "Esc", false, "stop a running listing"},
 		{actRefresh, "r", false, "re-list from the server"},
 		{actRefreshAlt, "F5", false, "re-list from the server"},
@@ -184,6 +186,8 @@ func defaultBindings() []defaultBinding {
 		{actTheme, "T", true, "theme (preview and switch)"},
 		{actCommands, "!", true, "your commands (commands.json)"},
 		{actSyncJobs, "j", true, "saved sync jobs"},
+		{actAccess, "A", true, "object access (ACL)"},
+		{actLock, "l", true, "Object Lock: retention, legal hold"},
 	}
 }
 
@@ -404,7 +408,7 @@ var namedKeys = map[string]tcell.Key{
 	"escape":    tcell.KeyEsc,
 	"tab":       tcell.KeyTab,
 	"backtab":   tcell.KeyBacktab,
-	"backspace": tcell.KeyBackspace2,
+	"backspace": tcell.KeyBackspace,
 	"del":       tcell.KeyDelete,
 	"delete":    tcell.KeyDelete,
 	"insert":    tcell.KeyInsert,
@@ -490,8 +494,7 @@ done:
 	}
 	r := runes[0]
 	if mods&tcell.ModCtrl != 0 {
-		// tcell reports Ctrl+letter as its own key constant with the rune
-		// cleared, so a Ctrl binding has to be expressed that way to match.
+		// tcell reports Ctrl+letter as its own key constant, so a Ctrl binding has to be expressed that way to match.
 		k, err := ctrlKeyFor(r)
 		if err != nil {
 			return parsedChord{}, err
@@ -544,6 +547,16 @@ func chordKey(key tcell.Key, ch rune, mods tcell.ModMask) string {
 	var b strings.Builder
 	if mods&tcell.ModAlt != 0 {
 		b.WriteString("alt-")
+	}
+	// Most terminals send one byte for each of these pairs, so a binding
+	// spelled either way matches whichever key code arrives.
+	switch key {
+	case tcell.KeyCtrlI:
+		key = tcell.KeyTab
+	case tcell.KeyCtrlM:
+		key = tcell.KeyEnter
+	case tcell.KeyBackspace2:
+		key = tcell.KeyBackspace
 	}
 	if key == tcell.KeyRune {
 		if mods&tcell.ModCtrl != 0 {

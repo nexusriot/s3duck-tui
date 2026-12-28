@@ -8,6 +8,7 @@ import (
 	"github.com/rivo/tview"
 
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
+	"github.com/nexusriot/s3duck-tui/internal/ui/term"
 	"github.com/nexusriot/s3duck-tui/internal/ui/theme"
 )
 
@@ -16,7 +17,7 @@ import (
 // cell, so the in-app switcher (ChooseTheme) can replace the palette later
 // without rebuilding the screen.
 func (c *Controller) applyTheme() error {
-	scr, err := tcell.NewScreen()
+	scr, err := term.NewScreen()
 	if err != nil {
 		return err
 	}

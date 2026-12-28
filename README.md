@@ -10,11 +10,13 @@ Features
 
 - Multiple profiles: static keys, `~/.aws` profiles (SSO, assume-role), anonymous access
 - Browse, filter and search buckets; streamed listings that stay responsive on huge prefixes
-- Downloads (parallel, resumable from 8 MiB) and uploads with progress, ETA and a background transfer queue
+- Downloads (parallel, resumable from 8 MiB) and uploads (resumable from 64 MiB) with progress, ETA and a background transfer queue
 - Copy / move / rename (cross-bucket and cross-profile), dual-pane Midnight Commander–style layout
 - Sync in any direction (including two-way) with a dry-run plan (always shown in the TUI); saved jobs
 - Versions, metadata, tags, storage classes, Glacier restores, presigned links (with QR codes)
 - Preview (text, JSON, CSV, archives, logs, images), edit in `$EDITOR`, diffs
+- Object ACLs, Object Lock, lifecycle and CORS rules edited with a diff before saving
+- Filter and search by name, size, age, date and storage class; optional mouse support
 - Safe delete (trash), read-only profiles, undo, activity log
 - Headless commands (`ls`, `cat`, `cp`, `mv`, `rm`, `sync`, …) for scripts and cron
 - Configurable keymap, themes and custom commands
@@ -32,7 +34,7 @@ Install
 go install github.com/nexusriot/s3duck-tui/cmd/s3duck-tui@latest
 ```
 
-or build from source with `go build ./cmd/s3duck-tui` (`make debs` builds `.deb` packages; see [Building and packaging](docs/DESIGN.md#building-and-packaging)).
+or build from source with `go build ./cmd/s3duck-tui` (`make build` or `make debs` builds in a pinned container and needs only Docker; see [Building and packaging](docs/DESIGN.md#building-and-packaging)).
 
 Quick start
 -------------

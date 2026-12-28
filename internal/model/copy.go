@@ -185,7 +185,7 @@ func (m *Model) headForCopy(ctx context.Context, sp copySpec) (ObjectMeta, error
 	if sp.srcVersion != "" {
 		in.VersionId = aws.String(sp.srcVersion)
 	}
-	out, err := m.Client.HeadObject(ctx, in)
+	out, err := m.api(ctx, sp.srcBucket).HeadObject(ctx, in)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -242,7 +242,7 @@ func (m *Model) copySingle(ctx context.Context, sp copySpec, head *ObjectMeta) e
 		in.StorageClass = s3t.StorageClass(class)
 	}
 
-	_, err := m.Client.CopyObject(ctx, in)
+	_, err := m.api(ctx, sp.dstBucket).CopyObject(ctx, in)
 	return err
 }
 
@@ -329,7 +329,7 @@ func (m *Model) copyMultipart(ctx context.Context, sp copySpec, size int64, srcE
 	// Tagging is optional on S3-compatible backends, so a failure degrades to
 	// "no tags" rather than failing a multi-gigabyte copy outright — the same
 	// trade the metadata editor makes.
-	if tagging, err := getObjectTagging(ctx, m.Client, sp.srcBucket, sp.srcKey, sp.srcVersion); err == nil && tagging != "" {
+	if tagging, err := getObjectTagging(ctx, m.api(ctx, sp.srcBucket), sp.srcBucket, sp.srcKey, sp.srcVersion); err == nil && tagging != "" {
 		create.Tagging = aws.String(tagging)
 	}
 	// A fresh multipart upload starts with no encryption of its own, so the
@@ -351,7 +351,7 @@ func (m *Model) copyMultipart(ctx context.Context, sp copySpec, size int64, srcE
 		}
 	}
 
-	started, err := m.Client.CreateMultipartUpload(ctx, create)
+	started, err := m.api(ctx, sp.dstBucket).CreateMultipartUpload(ctx, create)
 	if err != nil {
 		return fmt.Errorf("starting multipart copy of %s: %w", sp.srcKey, err)
 	}
@@ -363,7 +363,7 @@ func (m *Model) copyMultipart(ctx context.Context, sp copySpec, size int64, srcE
 		return err
 	}
 
-	if _, err := m.Client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+	if _, err := m.api(ctx, sp.dstBucket).CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:          aws.String(sp.dstBucket),
 		Key:             aws.String(sp.dstKey),
 		UploadId:        aws.String(uploadID),
@@ -385,7 +385,7 @@ func (m *Model) copyMultipart(ctx context.Context, sp copySpec, size int64, srcE
 func (m *Model) abortMultipart(ctx context.Context, sp copySpec, uploadID string) {
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
 	defer cancel()
-	_, _ = m.Client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+	_, _ = m.api(ctx, sp.dstBucket).AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(sp.dstBucket),
 		Key:      aws.String(sp.dstKey),
 		UploadId: aws.String(uploadID),
@@ -421,14 +421,14 @@ func (m *Model) copyParts(ctx context.Context, sp copySpec, parts []copyPart, up
 					Bucket:          aws.String(sp.dstBucket),
 					Key:             aws.String(sp.dstKey),
 					UploadId:        aws.String(uploadID),
-					PartNumber:      p.Number,
+					PartNumber:      aws.Int32(p.Number),
 					CopySource:      aws.String(source),
 					CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", p.Start, p.End)),
 				}
 				if srcETag != "" {
 					in.CopySourceIfMatch = aws.String(`"` + srcETag + `"`) // HEAD trimmed the quotes
 				}
-				out, err := m.Client.UploadPartCopy(ctx, in)
+				out, err := m.api(ctx, sp.dstBucket).UploadPartCopy(ctx, in)
 
 				mu.Lock()
 				defer mu.Unlock()
@@ -445,7 +445,7 @@ func (m *Model) copyParts(ctx context.Context, sp copySpec, parts []copyPart, up
 				if out.CopyPartResult != nil {
 					etag = out.CopyPartResult.ETag
 				}
-				done[i] = s3t.CompletedPart{ETag: etag, PartNumber: p.Number}
+				done[i] = s3t.CompletedPart{ETag: etag, PartNumber: aws.Int32(p.Number)}
 			}(i, p)
 			continue
 		}

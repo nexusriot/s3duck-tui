@@ -45,7 +45,7 @@ func (m *Model) ListVersionsUnder(ctx context.Context, bucket *Object, prefix st
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		page, err := m.Client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		page, err := m.api(ctx, *bucket.Key).ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 			Bucket:          aws.String(*bucket.Key),
 			Prefix:          aws.String(prefix),
 			KeyMarker:       keyMarker,
@@ -61,8 +61,8 @@ func (m *Model) ListVersionsUnder(ctx context.Context, bucket *Object, prefix st
 			refs = append(refs, VersionRef{
 				Key:          aws.ToString(v.Key),
 				VersionID:    aws.ToString(v.VersionId),
-				IsLatest:     v.IsLatest,
-				Size:         v.Size,
+				IsLatest:     aws.ToBool(v.IsLatest),
+				Size:         aws.ToInt64(v.Size),
 				LastModified: v.LastModified,
 			})
 		}
@@ -71,14 +71,14 @@ func (m *Model) ListVersionsUnder(ctx context.Context, bucket *Object, prefix st
 				Key:          aws.ToString(d.Key),
 				VersionID:    aws.ToString(d.VersionId),
 				IsDeleteMark: true,
-				IsLatest:     d.IsLatest,
+				IsLatest:     aws.ToBool(d.IsLatest),
 				LastModified: d.LastModified,
 			})
 		}
 		if !onPage(refs) {
 			return nil
 		}
-		if !page.IsTruncated {
+		if !aws.ToBool(page.IsTruncated) {
 			return nil
 		}
 		if !versionMarkersAdvance(keyMarker, versionMarker, page.NextKeyMarker, page.NextVersionIdMarker) {
@@ -197,9 +197,9 @@ func (m *Model) DeleteVersions(ctx context.Context, bucket *Object, refs []Versi
 			}
 			ids = append(ids, id)
 		}
-		out, err := m.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		out, err := m.api(ctx, *bucket.Key).DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(*bucket.Key),
-			Delete: &s3t.Delete{Objects: ids, Quiet: true},
+			Delete: &s3t.Delete{Objects: ids, Quiet: aws.Bool(true)},
 		})
 		if err != nil {
 			return deleted, failures, err

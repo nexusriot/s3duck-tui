@@ -15,12 +15,13 @@ func formConstructors(v *View) map[string]tview.Primitive {
 		"NewCreateProfileForm":  v.NewCreateProfileForm("h"),
 		"NewInputForm":          v.NewInputForm("h", "label", "value"),
 		"NewProfileOptionsForm": v.NewProfileOptionsForm("p", ProfileOptions{}, []string{""}, []string{""}),
+		"NewConnectionForm":     v.NewConnectionForm("p", ConnectionOptions{}, []string{"auto"}, []string{"config file"}),
 		"NewSearchForm":         v.NewSearchForm("h"),
 		"NewBatchRenameForm":    v.NewBatchRenameForm("h"),
 		"NewCopyMoveForm":       v.NewCopyMoveForm("h", []string{"b"}, "b", ""),
 		"NewObjectMetaForm":     v.NewObjectMetaForm("k", "summary", false),
 		"NewStorageClassForm":   v.NewStorageClassForm("k", "s", []string{"STANDARD"}, "STANDARD", []string{"Standard"}, false),
-		"NewCreateForm":         v.NewCreateForm("h", false),
+		"NewCreateForm":         v.NewCreateForm("h", false, ""),
 		"NewArchiveForm":        v.NewArchiveForm("h", []string{"tar.gz", "zip"}, "x.tar.gz", "/tmp"),
 	}
 }

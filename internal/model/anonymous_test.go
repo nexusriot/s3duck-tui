@@ -11,8 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 // fakeS3 is just enough of an S3 endpoint to see what a client sends: it
@@ -253,7 +251,7 @@ func TestAnonymousRefreshClientUsesHeadRegion(t *testing.T) {
 	if err := m.RefreshClient(&b); err != nil {
 		t.Fatalf("RefreshClient: %v", err)
 	}
-	if got := aws.ToString(m.Cf.Region); got != "eu-west-1" {
+	if got := regionOf(m, b); got != "eu-west-1" {
 		t.Errorf("region = %q, want eu-west-1", got)
 	}
 	reqs := f.requests()
@@ -270,6 +268,12 @@ func TestAnonymousRefreshClientUsesHeadRegion(t *testing.T) {
 	}
 }
 
+// regionOf is the region a model has on record for a bucket, "" for none.
+func regionOf(m *Model, bucket string) string {
+	r, _ := m.cachedRegion(bucket)
+	return r
+}
+
 // A keyed profile still asks GetBucketLocation (GET ?location), and a failed
 // lookup leaves the region untouched.
 func TestKeyedRefreshClientUsesGetBucketLocation(t *testing.T) {
@@ -281,7 +285,7 @@ func TestKeyedRefreshClientUsesGetBucketLocation(t *testing.T) {
 	if err := m.RefreshClient(&b); err != nil {
 		t.Fatalf("RefreshClient: %v", err)
 	}
-	if got := aws.ToString(m.Cf.Region); got != "ap-south-1" {
+	if got := regionOf(m, b); got != "ap-south-1" {
 		t.Errorf("region = %q, want ap-south-1", got)
 	}
 	if r := f.requests()[0]; r.Method != http.MethodGet || !r.URL.Query().Has("location") {
@@ -293,8 +297,8 @@ func TestKeyedRefreshClientUsesGetBucketLocation(t *testing.T) {
 	if err := m2.RefreshClient(&b); err == nil {
 		t.Error("an anonymous lookup with no region header succeeded")
 	}
-	if got := aws.ToString(m2.Cf.Region); got != "us-east-1" {
-		t.Errorf("a failed lookup changed the region to %q", got)
+	if got := regionOf(m2, b); got != "" {
+		t.Errorf("a failed lookup recorded the region to %q", got)
 	}
 }
 

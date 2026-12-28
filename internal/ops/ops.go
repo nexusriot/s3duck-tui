@@ -44,6 +44,13 @@ const (
 // starts: what to call it, what to confirm, and how big it is.
 type Descriptor struct {
 	Kind Kind
+	// Name heads the report in place of Kind ("Undo"); empty uses Kind.
+	Name string
+	// DoneLabel is what the report calls the finished count; empty is "Done".
+	DoneLabel string
+	// ServerSide says no bytes pass through this process, so the report does
+	// not claim that none were transferred.
+	ServerSide bool
 	// Title is the one-line job label ("5 obj → /home/u/dl").
 	Title string
 	// ConfirmText is the body of the pre-flight confirmation. Empty means the
@@ -141,6 +148,12 @@ type Result struct {
 	Failures []Failure
 	Canceled bool
 
+	// Note is one more line for the report.
+	Note string
+	// Paused is set when what was sent before a cancel or a failure is kept
+	// and the same transfer goes on from there; it says so in a few words.
+	Paused string
+
 	// Verified / Unverified count post-transfer checksum comparisons: how many
 	// units were confirmed byte-for-byte, and how many could not be (a
 	// multipart object with no whole-object checksum).
@@ -158,6 +171,14 @@ func (r Result) Failed() int { return len(r.Failures) }
 type ledger struct {
 	mu  sync.Mutex
 	res Result
+}
+
+// pause records that the transfer can go on later, in the report as well.
+func (l *ledger) pause(why string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.res.Paused = why
+	l.res.Note = "What was sent is kept: upload the same file to the same place to go on from there."
 }
 
 func (l *ledger) ok(bytes int64, overwrote bool) {

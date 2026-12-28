@@ -4,6 +4,7 @@
 #
 #   rpmbuild -bb --target <rpm-arch>-linux \
 #     --define '_s3duck_version X.Y.Z' --define '_s3duck_bin /abs/path' \
+#     --define '_s3duck_completions /abs/dir' \
 #     packaging/rpm/s3duck-tui.spec
 
 # The binary is already stripped (-s -w); there is nothing for these to do,
@@ -31,6 +32,12 @@ S3-compatible object storage.
 
 %install
 install -D -m 0755 %{_s3duck_bin} %{buildroot}%{_bindir}/s3duck-tui
+install -D -m 0644 %{_s3duck_completions}/bash %{buildroot}%{_datadir}/bash-completion/completions/s3duck-tui
+install -D -m 0644 %{_s3duck_completions}/zsh %{buildroot}%{_datadir}/zsh/site-functions/_s3duck-tui
+install -D -m 0644 %{_s3duck_completions}/fish %{buildroot}%{_datadir}/fish/vendor_completions.d/s3duck-tui.fish
 
 %files
 %{_bindir}/s3duck-tui
+%{_datadir}/bash-completion/completions/s3duck-tui
+%{_datadir}/zsh/site-functions/_s3duck-tui
+%{_datadir}/fish/vendor_completions.d/s3duck-tui.fish

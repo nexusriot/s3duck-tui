@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -367,20 +368,29 @@ func TestCopySkippedFileIsNeitherDoneNorMoved(t *testing.T) {
 	}
 }
 
-// A folder move that skipped some of its objects hands the skip set to the
-// undo ledger, which needs it to leave those objects alone.
-func TestCopyFolderMoveCarriesTheSkipSet(t *testing.T) {
-	mv := &fakeMover{}
-	c := newCopy(mv, folder("docs"))
+// A folder move records the keys it wrote, so that its undo leaves alone what
+// the user kept and whatever else is in the destination.
+func TestCopyFolderMoveRecordsWhatItWrote(t *testing.T) {
+	mv := newBucketFake("from/docs/a", "from/docs/kept", "to/docs/kept", "to/docs/older")
+	c := newCopy(&fakeMover{}, folder("docs"))
+	c.Mover = mv
 	c.Move = true
-	c.Skip = map[string]bool{"to/docs/kept.txt": true}
+	c.Skip = map[string]bool{"to/docs/kept": true}
 
 	var moved []Transfer
 	c.OnMoved = func(m []Transfer) { moved = m }
 	c.Run(context.Background(), &recorder{})
 
-	if len(moved) != 1 || !moved[0].Skip["to/docs/kept.txt"] {
-		t.Errorf("moved = %+v, want the folder with its skip set", moved)
+	if len(moved) != 1 || !reflect.DeepEqual(moved[0].Keys, []string{"to/docs/a"}) {
+		t.Fatalf("moved = %+v, want the folder with the one key it wrote", moved)
+	}
+	undo := &PairMove{Name: "Undo", Pairs: []Transfer{moved[0].Inverse()}, Mover: mv}
+	if res := undo.Run(context.Background(), &recorder{}); res.Done != 1 || res.Failed() != 0 {
+		t.Errorf("undo: %+v", res)
+	}
+	want := "from/docs/a from/docs/kept to/docs/kept to/docs/older"
+	if got := mv.list(); got != want {
+		t.Errorf("after the undo: %s\nwant %s", got, want)
 	}
 }
 

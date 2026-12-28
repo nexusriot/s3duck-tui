@@ -137,15 +137,15 @@ func (m *Model) Conflicts(ctx context.Context, bucket *Object, keys []string) ([
 func (m *Model) conflictingFolders(ctx context.Context, bucket *Object, folders []string) ([]string, error) {
 	var found []string
 	for _, prefix := range folders {
-		out, err := m.Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		out, err := m.api(ctx, *bucket.Key).ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 			Bucket:  aws.String(*bucket.Key),
 			Prefix:  aws.String(prefix),
-			MaxKeys: 1,
+			MaxKeys: aws.Int32(1),
 		})
 		if err != nil {
 			return nil, err
 		}
-		if out.KeyCount > 0 || len(out.Contents) > 0 {
+		if aws.ToInt32(out.KeyCount) > 0 || len(out.Contents) > 0 {
 			found = append(found, prefix)
 		}
 	}
@@ -175,7 +175,7 @@ func (m *Model) conflictsByHead(ctx context.Context, bucket *Object, keys []stri
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			_, err := m.Client.HeadObject(ctx, &s3.HeadObjectInput{
+			_, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
 				Bucket: aws.String(*bucket.Key),
 				Key:    aws.String(k),
 			})
@@ -296,7 +296,7 @@ func (m *Model) conflictsByListing(ctx context.Context, bucket *Object, prefix, 
 		if page == conflictListPages(len(keys)) {
 			return nil, false, nil
 		}
-		out, err := m.Client.ListObjectsV2(ctx, in)
+		out, err := m.api(ctx, *bucket.Key).ListObjectsV2(ctx, in)
 		if err != nil {
 			return nil, false, err
 		}
@@ -306,7 +306,7 @@ func (m *Model) conflictsByListing(ctx context.Context, bucket *Object, prefix, 
 				found = append(found, k)
 			}
 		}
-		if !out.IsTruncated || out.NextContinuationToken == nil {
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
 			break
 		}
 		in.ContinuationToken = out.NextContinuationToken

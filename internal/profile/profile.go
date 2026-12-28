@@ -6,6 +6,8 @@ package profile
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
@@ -21,9 +23,19 @@ func ModelConfig(p *cfg.Config) model.Config {
 	mc := model.NewConfig(
 		p.BaseUrl, p.Region, p.AccessKey, p.SecretKey, p.SessionToken,
 		!p.IgnoreSsl, p.MaxBytesPerSec)
+	mc.Name = p.Name
+	mc.UploadState = UploadStateDir()
 	mc.AWSProfile = p.AWSProfile
 	mc.Anonymous = p.Anonymous
 	mc.PublicBuckets = p.PublicBuckets
+	mc.ReadOnly = p.ReadOnly
+	mc.Proxy = p.Proxy
+	mc.CABundle = p.CABundle
+	mc.Addressing = p.Addressing
+	mc.RequestPayer = p.RequestPayer
+	mc.DualStack = p.DualStack
+	mc.Accelerate = p.Accelerate
+	mc.Credentials, mc.CredentialsLabel = secretProvider(p)
 	mc.Write = model.WriteOptions{
 		DetectMime:        !p.NoMimeDetect,
 		SSE:               p.SSE,
@@ -31,6 +43,20 @@ func ModelConfig(p *cfg.Config) model.Config {
 		ChecksumAlgorithm: p.ChecksumAlgo,
 	}
 	return mc
+}
+
+// UploadStateDir is where unfinished uploads are recorded:
+// $XDG_STATE_HOME/s3duck-tui/uploads, or "" when there is no home directory.
+func UploadStateDir() string {
+	base := os.Getenv("XDG_STATE_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		base = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(base, "s3duck-tui", "uploads")
 }
 
 // Open builds a client for a profile, the same way opening it in the TUI

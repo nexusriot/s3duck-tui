@@ -402,11 +402,11 @@ func TestProfileFormFitsItsDialog(t *testing.T) {
 	form.SetRect(0, 0, w, ProfileFormHeight)
 	form.Draw(screen)
 	for y := 1; y < ProfileFormHeight-1; y++ {
-		r, _, _, _ := screen.GetContent(w-1, y)
-		if r != '│' && r != '║' {
+		r, _, _ := screen.Get(w-1, y)
+		if r != "│" && r != "║" {
 			t.Errorf("width %d, row %d: right border is %q, a field ran over it", w, y, r)
 		}
-		if r, _, _, _ := screen.GetContent(w, y); r != ' ' {
+		if r, _, _ := screen.Get(w, y); r != " " {
 			t.Errorf("width %d, row %d: %q drawn past the dialog", w, y, r)
 		}
 	}
@@ -459,8 +459,8 @@ func TestFooterKeepsWholeHints(t *testing.T) {
 		v.Frame.Draw(screen)
 		var line strings.Builder
 		for x := 0; x < w; x++ {
-			r, _, _, _ := screen.GetContent(x, 28)
-			line.WriteRune(r)
+			r, _, _ := screen.Get(x, 28)
+			line.WriteString(r)
 		}
 		got := strings.TrimSpace(line.String())
 		if !strings.HasPrefix(got, "[↓,↑]Down/Up") || !strings.HasSuffix(got, "[Ctrl+H]Hotkeys [Ctrl+Q]Quit") {

@@ -11,8 +11,10 @@ import (
 
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/profile"
 	"github.com/nexusriot/s3duck-tui/internal/session"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
+	"github.com/nexusriot/s3duck-tui/internal/ui/term"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
 	u "github.com/nexusriot/s3duck-tui/internal/utils"
 )
@@ -154,28 +156,60 @@ func (c *Controller) EditConfigEntry() {
 			}
 		}
 
+		// A profile whose key is not in the config file shows an empty field.
+		// Left empty it keeps the key; a value typed there replaces it where
+		// it lives, which a command does not allow.
+		source, oldName := profile.SecretSourceOf(entry), entry.Name
+		if source == profile.SecretFromCommand && secretKey != "" {
+			c.error("Failed to save config", fmt.Errorf("this profile's secret key comes from a command; change that in o › Connection first"))
+			return
+		}
+		newSecret := secretKey
+		if source != profile.SecretInConfig {
+			secretKey = ""
+		}
+
 		// Restored if the write fails: an edit kept only in memory (a rename
 		// in particular — SaveLocation finds profiles by name on disk) is not
 		// what the file holds, and would quietly diverge from it.
-		prev := *entry
-		entry.Name = name
-		entry.BaseUrl = url
-		entry.Region = region
-		entry.AccessKey = accessKey
-		entry.SecretKey = secretKey
-		entry.SessionToken = strings.TrimSpace(sessionToken)
-		entry.IgnoreSsl = ignoreSsl
-		entry.DownloadDir = strings.TrimSpace(downloadDir)
-		entry.MaxBytesPerSec = parseMaxBps(cForm.GetFormItem(8).(*tview.InputField).GetText())
+		save := func() {
+			prev := *entry
+			entry.Name = name
+			entry.BaseUrl = url
+			entry.Region = region
+			entry.AccessKey = accessKey
+			entry.SecretKey = secretKey
+			entry.SessionToken = strings.TrimSpace(sessionToken)
+			entry.IgnoreSsl = ignoreSsl
+			entry.DownloadDir = strings.TrimSpace(downloadDir)
+			entry.MaxBytesPerSec = parseMaxBps(cForm.GetFormItem(8).(*tview.InputField).GetText())
 
-		if err := c.params.WriteConfig(); err != nil {
-			*entry = prev
-			c.error("Failed to save config", err)
+			if err := c.params.WriteConfig(); err != nil {
+				*entry = prev
+				c.error("Failed to save config", err)
+				return
+			}
+			lay.Close()
+			c.fillConfigData()
+			c.view.List.SetCurrentItem(i)
+			if source == profile.SecretInKeyring && name != oldName {
+				c.dropSecret(oldName)
+			}
+		}
+		if source != profile.SecretInKeyring || newSecret == "" && name == oldName {
+			save()
 			return
 		}
-		lay.Close()
-		c.fillConfigData()
-		c.view.List.SetCurrentItem(i)
+		c.withKeyring("Updating the keyring…", func(ctx context.Context) error {
+			st, err := c.openKeyring()
+			if err != nil {
+				return err
+			}
+			if newSecret != "" {
+				return st.Set(ctx, name, newSecret)
+			}
+			return profile.CopySecret(ctx, st, oldName, name)
+		}, save)
 	})
 	cForm.AddButton("Cancel", func() {
 		lay.Close()
@@ -215,12 +249,25 @@ func (c *Controller) CopyProfile() {
 			}
 			conf := *entry
 			conf.Name = newName
-			if err := c.params.CopyConfig(conf); err != nil {
-				c.error("Failed to copy config", err)
+			save := func() {
+				if err := c.params.CopyConfig(conf); err != nil {
+					c.error("Failed to copy config", err)
+					return
+				}
+				c.fillConfigData()
+				c.view.List.SetCurrentItem(len(c.params.Config) - 1)
+			}
+			if profile.SecretSourceOf(&conf) != profile.SecretInKeyring {
+				save()
 				return
 			}
-			c.fillConfigData()
-			c.view.List.SetCurrentItem(len(c.params.Config) - 1)
+			c.withKeyring("Copying the secret key…", func(ctx context.Context) error {
+				st, err := c.openKeyring()
+				if err != nil {
+					return err
+				}
+				return profile.CopySecret(ctx, st, cur, newName)
+			}, save)
 		})
 	confirmLay = c.pushRaw(confirm)
 }
@@ -376,16 +423,16 @@ func (c *Controller) CheckProfile() {
 			// be checked is that each named public bucket answers unsigned.
 			n, err := checkPublicBuckets(context.Background(), probe, cf.PublicBuckets)
 			if err != nil {
-				c.error(fmt.Sprintf("error checking profile %s", cf.Name), err)
+				c.error(fmt.Sprintf("error checking profile %s%s", cf.Name, viaProxy(cf)), err)
 				return
 			}
-			c.success(fmt.Sprintf("successfully checked profile %s: %d public bucket(s) readable", cf.Name, n))
+			c.success(fmt.Sprintf("successfully checked profile %s: %d public bucket(s) readable%s", cf.Name, n, viaProxy(cf)))
 			return
 		}
 		if _, err := probe.ListBuckets(context.Background()); err != nil {
-			c.error(fmt.Sprintf("error checking profile %s", cf.Name), err)
+			c.error(fmt.Sprintf("error checking profile %s%s", cf.Name, viaProxy(cf)), err)
 		} else {
-			c.success(fmt.Sprintf("successfully checked profile %s", cf.Name))
+			c.success(fmt.Sprintf("successfully checked profile %s%s", cf.Name, viaProxy(cf)))
 		}
 	}()
 }
@@ -446,9 +493,13 @@ func (c *Controller) DeleteConfigEntry() {
 			// Inline for the same reason as CopyProfile: the profile list is
 			// UI state, and a background goroutine rewriting it raced every
 			// handler that reads it.
+			gone := c.configAt(i)
 			if err := c.params.DeleteConfig(i); err != nil {
 				c.error("Failed to delete config", err)
 				return
+			}
+			if gone != nil && profile.SecretSourceOf(gone) == profile.SecretInKeyring {
+				c.dropSecret(gone.Name)
 			}
 			c.fillConfigData()
 		})
@@ -465,7 +516,7 @@ func (c *Controller) setConfigInput() {
 			c.Stop()
 			return nil
 		}
-		return event
+		return term.TextKey(c.view.App.GetFocus(), event)
 	})
 
 	c.view.List.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
@@ -485,7 +536,7 @@ func (c *Controller) setConfigInput() {
 		case tcell.KeyCtrlY:
 			c.CopyProfile()
 			return nil
-		case tcell.KeyCtrlI:
+		case tcell.KeyCtrlI, tcell.KeyTab: // one byte in most terminals
 			c.ImportAWSProfiles()
 			return nil
 		case tcell.KeyCtrlH:
@@ -544,11 +595,14 @@ func (c *Controller) fillConfigDetails(cur string) {
 			fmt.Fprintf(c.view.Details, "[blue] Region: [white] %s\n", tview.Escape(*item.Region))
 		}
 		fmt.Fprintf(c.view.Details, "[blue] Ssl: [white] %v\n", !item.IgnoreSsl)
+		if s := connectionSummary(item); s != "default" {
+			fmt.Fprintf(c.view.Details, "[blue] Connection: [white] %s\n", tview.Escape(s))
+		}
 		// The options are what decide whether this profile can be written to
 		// at all, so they belong where the profile is chosen — not only
 		// behind the form that edits them.
 		fmt.Fprintf(c.view.Details, "[blue] Credentials: [white] %s\n",
-			modelConfigFor(item).CredentialSource())
+			tview.Escape(modelConfigFor(item).CredentialSource()))
 		if item.ReadOnly {
 			fmt.Fprintf(c.view.Details, "[red] READ-ONLY[white] — every write is refused\n")
 		}
@@ -642,6 +696,17 @@ func (c *Controller) Duck() {
 	// Restores this profile is waiting on may have finished while it was
 	// closed; check now rather than a poll interval from now.
 	c.scheduleRestoreCheck()
+	if !c.activeConfig.ReadOnly {
+		go func() {
+			n, err := mdl.DropStaleUploads(context.Background())
+			if n > 0 {
+				c.logActivity("aborted %d unfinished upload(s) older than a week", n)
+			}
+			if err != nil {
+				c.logActivity("an old unfinished upload could not be aborted: %v", err)
+			}
+		}()
+	}
 	// A location from the command line wins over the remembered one, once.
 	if loc != nil {
 		c.openLocation(loc.Bucket, loc.Key)

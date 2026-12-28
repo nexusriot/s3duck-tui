@@ -129,7 +129,7 @@ func newStore(t *testing.T) *store {
 		t.Fatalf("model: %v", err)
 	}
 	name := bucketName(t)
-	if err := m.CreateBucket(&name, false); err != nil {
+	if err := m.CreateBucket(&name, "", false); err != nil {
 		t.Fatalf("creating bucket %s: %v", name, err)
 	}
 	s := &store{t: t, m: m, name: name, bucket: &model.Object{Key: aws.String(name), Ot: model.Bucket}}

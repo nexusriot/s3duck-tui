@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/ops"
 	"github.com/nexusriot/s3duck-tui/internal/syncer"
 )
 
@@ -62,7 +63,7 @@ func itEnv(key, fallback string) string {
 func itBucket(t *testing.T, m *model.Model, name string) *model.Object {
 	t.Helper()
 	ctx := context.Background()
-	_ = m.CreateBucket(&name, false)
+	_ = m.CreateBucket(&name, "", false)
 	bucket := &model.Object{Key: &name, Ot: model.Bucket}
 	// Best effort, every version included: against a shared, persistent
 	// server the suite used to leave one bucket per test behind. What a
@@ -497,12 +498,13 @@ func TestIntegrationRemoveSourceMarkers(t *testing.T) {
 
 	// The refusal that made the old call a no-op.
 	if err := m.DeleteKey(ctx, "moved/empty/", bucket); err == nil {
-		t.Fatal("DeleteKey accepted a folder marker; removeSourceMarkers can rely on it again")
+		t.Fatal("DeleteKey accepted a folder marker; RemoveMarkers can rely on it again")
 	}
 
+	store := ops.ModelCross{Src: m, SrcBucket: bucket}
 	markers := []string{"moved/", "moved/empty/", "moved/deep/er/"}
-	if err := removeSourceMarkers(ctx, m, bucket, markers); err != nil {
-		t.Fatalf("removeSourceMarkers: %v", err)
+	if err := store.RemoveMarkers(ctx, markers); err != nil {
+		t.Fatalf("RemoveMarkers: %v", err)
 	}
 	if got := itKeys(t, m, bucket, "moved/"); len(got) != 0 {
 		t.Errorf("markers left on the source: %v", got)
@@ -510,7 +512,7 @@ func TestIntegrationRemoveSourceMarkers(t *testing.T) {
 	if got := itKeys(t, m, bucket, "moved-sibling/"); len(got) != 1 {
 		t.Errorf("the sibling folder was touched: %v", got)
 	}
-	if err := removeSourceMarkers(ctx, m, bucket, nil); err != nil {
+	if err := store.RemoveMarkers(ctx, nil); err != nil {
 		t.Errorf("no markers: %v", err)
 	}
 }

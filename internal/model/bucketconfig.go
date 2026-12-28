@@ -139,7 +139,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 	}
 	name := aws.String(*bucket.Key)
 	info := BucketConfigInfo{Region: "us-east-1"}
-	c := m.Client
+	c := m.api(ctx, *bucket.Key)
 
 	var wg sync.WaitGroup
 	run := func(f func()) {
@@ -158,9 +158,9 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 			info.Region = loc
 			return
 		}
-		if loc, err := m.GetBucketLocation(bucket.Key); err == nil && loc != nil && *loc != "" {
-			info.Region = *loc
-			m.rememberRegion(*bucket.Key, *loc)
+		if loc, err := m.lookupRegion(ctx, *bucket.Key); err == nil {
+			info.Region = loc
+			m.rememberRegion(*bucket.Key, loc)
 		}
 	})
 	run(func() {
@@ -293,7 +293,7 @@ func summarizeEncryption(conf *s3t.ServerSideEncryptionConfiguration) ConfigItem
 	if k := aws.ToString(d.KMSMasterKeyID); k != "" {
 		item.Value += ", key " + k
 	}
-	if r.BucketKeyEnabled {
+	if aws.ToBool(r.BucketKeyEnabled) {
 		item.Value += ", bucket key on"
 	}
 	return item
@@ -306,11 +306,12 @@ func summarizeObjectLock(conf *s3t.ObjectLockConfiguration) ConfigItem {
 	item := ConfigItem{State: ConfigSet, Value: "on"}
 	if conf.Rule != nil && conf.Rule.DefaultRetention != nil {
 		dr := conf.Rule.DefaultRetention
+		days, years := aws.ToInt32(dr.Days), aws.ToInt32(dr.Years)
 		switch {
-		case dr.Days > 0:
-			item.Value += fmt.Sprintf(", default retention %s %d day(s)", dr.Mode, dr.Days)
-		case dr.Years > 0:
-			item.Value += fmt.Sprintf(", default retention %s %d year(s)", dr.Mode, dr.Years)
+		case days > 0:
+			item.Value += fmt.Sprintf(", default retention %s %d day(s)", dr.Mode, days)
+		case years > 0:
+			item.Value += fmt.Sprintf(", default retention %s %d year(s)", dr.Mode, years)
 		}
 	}
 	return item
@@ -324,10 +325,10 @@ func summarizePublicAccessBlock(conf *s3t.PublicAccessBlockConfiguration) Config
 		name string
 		on   bool
 	}{
-		{"BlockPublicAcls", conf.BlockPublicAcls},
-		{"IgnorePublicAcls", conf.IgnorePublicAcls},
-		{"BlockPublicPolicy", conf.BlockPublicPolicy},
-		{"RestrictPublicBuckets", conf.RestrictPublicBuckets},
+		{"BlockPublicAcls", aws.ToBool(conf.BlockPublicAcls)},
+		{"IgnorePublicAcls", aws.ToBool(conf.IgnorePublicAcls)},
+		{"BlockPublicPolicy", aws.ToBool(conf.BlockPublicPolicy)},
+		{"RestrictPublicBuckets", aws.ToBool(conf.RestrictPublicBuckets)},
 	}
 	on := 0
 	var detail []string
@@ -393,33 +394,33 @@ func summarizePolicy(doc string) ConfigItem {
 
 // lifecycleFilter renders a rule's scope.
 func lifecycleFilter(r s3t.LifecycleRule) string {
-	switch f := r.Filter.(type) {
-	case *s3t.LifecycleRuleFilterMemberPrefix:
-		if f.Value != "" {
-			return "prefix " + f.Value
-		}
-	case *s3t.LifecycleRuleFilterMemberTag:
-		return fmt.Sprintf("tag %s=%s", aws.ToString(f.Value.Key), aws.ToString(f.Value.Value))
-	case *s3t.LifecycleRuleFilterMemberObjectSizeGreaterThan:
-		return fmt.Sprintf("objects over %d bytes", f.Value)
-	case *s3t.LifecycleRuleFilterMemberObjectSizeLessThan:
-		return fmt.Sprintf("objects under %d bytes", f.Value)
-	case *s3t.LifecycleRuleFilterMemberAnd:
-		var parts []string
-		if p := aws.ToString(f.Value.Prefix); p != "" {
-			parts = append(parts, "prefix "+p)
-		}
-		for _, t := range f.Value.Tags {
-			parts = append(parts, fmt.Sprintf("tag %s=%s", aws.ToString(t.Key), aws.ToString(t.Value)))
-		}
-		if f.Value.ObjectSizeGreaterThan > 0 {
-			parts = append(parts, fmt.Sprintf("over %d bytes", f.Value.ObjectSizeGreaterThan))
-		}
-		if f.Value.ObjectSizeLessThan > 0 {
-			parts = append(parts, fmt.Sprintf("under %d bytes", f.Value.ObjectSizeLessThan))
-		}
-		if len(parts) > 0 {
-			return strings.Join(parts, " and ")
+	if f := r.Filter; f != nil {
+		switch {
+		case f.And != nil:
+			var parts []string
+			if p := aws.ToString(f.And.Prefix); p != "" {
+				parts = append(parts, "prefix "+p)
+			}
+			for _, t := range f.And.Tags {
+				parts = append(parts, fmt.Sprintf("tag %s=%s", aws.ToString(t.Key), aws.ToString(t.Value)))
+			}
+			if n := aws.ToInt64(f.And.ObjectSizeGreaterThan); n > 0 {
+				parts = append(parts, fmt.Sprintf("over %d bytes", n))
+			}
+			if n := aws.ToInt64(f.And.ObjectSizeLessThan); n > 0 {
+				parts = append(parts, fmt.Sprintf("under %d bytes", n))
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, " and ")
+			}
+		case f.Tag != nil:
+			return fmt.Sprintf("tag %s=%s", aws.ToString(f.Tag.Key), aws.ToString(f.Tag.Value))
+		case f.ObjectSizeGreaterThan != nil:
+			return fmt.Sprintf("objects over %d bytes", *f.ObjectSizeGreaterThan)
+		case f.ObjectSizeLessThan != nil:
+			return fmt.Sprintf("objects under %d bytes", *f.ObjectSizeLessThan)
+		case aws.ToString(f.Prefix) != "":
+			return "prefix " + *f.Prefix
 		}
 	}
 	// The rule-level Prefix is deprecated for writing, but a bucket configured
@@ -448,28 +449,28 @@ func summarizeLifecycle(rules []s3t.LifecycleRule) ConfigItem {
 			if t.Date != nil {
 				acts = append(acts, fmt.Sprintf("→ %s on %s", t.StorageClass, t.Date.Format("2006-01-02")))
 			} else {
-				acts = append(acts, fmt.Sprintf("→ %s after %dd", t.StorageClass, t.Days))
+				acts = append(acts, fmt.Sprintf("→ %s after %dd", t.StorageClass, aws.ToInt32(t.Days)))
 			}
 		}
 		if e := r.Expiration; e != nil {
 			switch {
 			case e.Date != nil:
 				acts = append(acts, "expire on "+e.Date.Format("2006-01-02"))
-			case e.Days > 0:
-				acts = append(acts, fmt.Sprintf("expire after %dd", e.Days))
+			case aws.ToInt32(e.Days) > 0:
+				acts = append(acts, fmt.Sprintf("expire after %dd", aws.ToInt32(e.Days)))
 			}
-			if e.ExpiredObjectDeleteMarker {
+			if aws.ToBool(e.ExpiredObjectDeleteMarker) {
 				acts = append(acts, "remove expired delete markers")
 			}
 		}
 		for _, t := range r.NoncurrentVersionTransitions {
-			acts = append(acts, fmt.Sprintf("noncurrent → %s after %dd", t.StorageClass, t.NoncurrentDays))
+			acts = append(acts, fmt.Sprintf("noncurrent → %s after %dd", t.StorageClass, aws.ToInt32(t.NoncurrentDays)))
 		}
-		if e := r.NoncurrentVersionExpiration; e != nil && e.NoncurrentDays > 0 {
-			acts = append(acts, fmt.Sprintf("noncurrent expire after %dd", e.NoncurrentDays))
+		if e := r.NoncurrentVersionExpiration; e != nil && aws.ToInt32(e.NoncurrentDays) > 0 {
+			acts = append(acts, fmt.Sprintf("noncurrent expire after %dd", aws.ToInt32(e.NoncurrentDays)))
 		}
-		if a := r.AbortIncompleteMultipartUpload; a != nil && a.DaysAfterInitiation > 0 {
-			acts = append(acts, fmt.Sprintf("abort incomplete uploads after %dd", a.DaysAfterInitiation))
+		if a := r.AbortIncompleteMultipartUpload; a != nil && aws.ToInt32(a.DaysAfterInitiation) > 0 {
+			acts = append(acts, fmt.Sprintf("abort incomplete uploads after %dd", aws.ToInt32(a.DaysAfterInitiation)))
 		}
 		id := aws.ToString(r.ID)
 		if id == "" {
@@ -495,8 +496,8 @@ func summarizeCORS(rules []s3t.CORSRule) ConfigItem {
 		if len(r.ExposeHeaders) > 0 {
 			extra = append(extra, "exposes "+strings.Join(r.ExposeHeaders, ", "))
 		}
-		if r.MaxAgeSeconds > 0 {
-			extra = append(extra, fmt.Sprintf("max age %ds", r.MaxAgeSeconds))
+		if age := aws.ToInt32(r.MaxAgeSeconds); age > 0 {
+			extra = append(extra, fmt.Sprintf("max age %ds", age))
 		}
 		if len(extra) > 0 {
 			line += " (" + strings.Join(extra, "; ") + ")"
@@ -535,23 +536,23 @@ func summarizeWebsite(out *s3.GetBucketWebsiteOutput) ConfigItem {
 
 // replicationFilter renders a replication rule's scope.
 func replicationFilter(r s3t.ReplicationRule) string {
-	switch f := r.Filter.(type) {
-	case *s3t.ReplicationRuleFilterMemberPrefix:
-		if f.Value != "" {
-			return "prefix " + f.Value
-		}
-	case *s3t.ReplicationRuleFilterMemberTag:
-		return fmt.Sprintf("tag %s=%s", aws.ToString(f.Value.Key), aws.ToString(f.Value.Value))
-	case *s3t.ReplicationRuleFilterMemberAnd:
-		var parts []string
-		if p := aws.ToString(f.Value.Prefix); p != "" {
-			parts = append(parts, "prefix "+p)
-		}
-		for _, t := range f.Value.Tags {
-			parts = append(parts, fmt.Sprintf("tag %s=%s", aws.ToString(t.Key), aws.ToString(t.Value)))
-		}
-		if len(parts) > 0 {
-			return strings.Join(parts, " and ")
+	if f := r.Filter; f != nil {
+		switch {
+		case f.And != nil:
+			var parts []string
+			if p := aws.ToString(f.And.Prefix); p != "" {
+				parts = append(parts, "prefix "+p)
+			}
+			for _, t := range f.And.Tags {
+				parts = append(parts, fmt.Sprintf("tag %s=%s", aws.ToString(t.Key), aws.ToString(t.Value)))
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, " and ")
+			}
+		case f.Tag != nil:
+			return fmt.Sprintf("tag %s=%s", aws.ToString(f.Tag.Key), aws.ToString(f.Tag.Value))
+		case aws.ToString(f.Prefix) != "":
+			return "prefix " + *f.Prefix
 		}
 	}
 	// Same as lifecycleFilter: V1 replication rules carry the prefix here.
@@ -642,7 +643,7 @@ func (m *Model) SetBucketVersioning(ctx context.Context, bucket *Object, enabled
 	if enabled {
 		status = s3t.BucketVersioningStatusEnabled
 	}
-	_, err := m.Client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+	_, err := m.api(ctx, *bucket.Key).PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
 		Bucket:                  aws.String(*bucket.Key),
 		VersioningConfiguration: &s3t.VersioningConfiguration{Status: status},
 	})
@@ -656,7 +657,7 @@ func (m *Model) PutBucketTags(ctx context.Context, bucket *Object, tags map[stri
 		return fmt.Errorf("bucket is nil")
 	}
 	if len(tags) == 0 {
-		_, err := m.Client.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: aws.String(*bucket.Key)})
+		_, err := m.api(ctx, *bucket.Key).DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: aws.String(*bucket.Key)})
 		return err
 	}
 	keys := make([]string, 0, len(tags))
@@ -668,7 +669,7 @@ func (m *Model) PutBucketTags(ctx context.Context, bucket *Object, tags map[stri
 	for _, k := range keys {
 		set = append(set, s3t.Tag{Key: aws.String(k), Value: aws.String(tags[k])})
 	}
-	_, err := m.Client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
+	_, err := m.api(ctx, *bucket.Key).PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
 		Bucket:  aws.String(*bucket.Key),
 		Tagging: &s3t.Tagging{TagSet: set},
 	})

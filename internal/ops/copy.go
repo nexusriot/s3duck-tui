@@ -40,24 +40,6 @@ type CopyItem struct {
 	SizeKnown bool
 }
 
-// Transfer records one completed move, source and destination, so it can be
-// inverted into an undo.
-type Transfer struct {
-	SrcBucket, DstBucket *model.Object
-	SrcKey, DstKey       string
-	IsFolder             bool
-	// Skip is the run's skip set: destination keys the overwrite scan left
-	// alone. For a folder, the ones under DstKey were NOT moved — their
-	// sources are still in place and their destinations hold what was there
-	// before — so an undo must leave both alone rather than move the whole
-	// destination folder back over the sources the user chose to keep.
-	Skip map[string]bool
-	// Size is a moved file's size when SizeKnown is set, so the undo's copy
-	// back needs no HEAD either.
-	Size      int64
-	SizeKnown bool
-}
-
 // Copy copies — or, with Move set, moves — items between prefixes or buckets
 // on the same endpoint. The bytes never pass through this process: the server
 // does the work, and all this reports is how many objects it has acknowledged.
@@ -128,7 +110,19 @@ func (c *Copy) Run(ctx context.Context, rep Reporter) Result {
 			continue
 		}
 
-		n, err := c.apply(ctx, rep, it, dstKey)
+		n, keys, err := c.apply(ctx, rep, it, dstKey)
+		if c.Move && n > 0 && (err == nil || it.IsFolder) {
+			// A folder that stopped part-way is recorded too, with what did
+			// move, so an undo can bring those objects back.
+			t := Transfer{
+				SrcBucket: c.SrcBucket, DstBucket: c.DstBucket,
+				SrcKey: it.SrcKey, DstKey: dstKey, IsFolder: it.IsFolder,
+			}
+			if it.IsFolder {
+				t.Keys = keys
+			}
+			moved = append(moved, t)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				// A cancel, not a failure: reporting it as one would offer a
@@ -146,13 +140,6 @@ func (c *Copy) Run(ctx context.Context, rep Reporter) Result {
 
 		led.ok(0, false)
 		led.addObjects(n)
-		if c.Move && n > 0 {
-			moved = append(moved, Transfer{
-				SrcBucket: c.SrcBucket, DstBucket: c.DstBucket,
-				SrcKey: it.SrcKey, DstKey: dstKey, IsFolder: it.IsFolder,
-				Skip: c.Skip,
-			})
-		}
 	}
 
 	if c.Move && len(moved) > 0 && c.OnMoved != nil {
@@ -236,7 +223,6 @@ func (c *Copy) runFiles(ctx context.Context, rep Reporter, led *ledger, moved *[
 			*moved = append(*moved, Transfer{
 				SrcBucket: c.SrcBucket, DstBucket: c.DstBucket,
 				SrcKey: it.SrcKey, DstKey: files[k].Dst,
-				Skip: c.Skip,
 				Size: it.Size, SizeKnown: it.SizeKnown,
 			})
 		}
@@ -245,9 +231,14 @@ func (c *Copy) runFiles(ctx context.Context, rep Reporter, led *ledger, moved *[
 }
 
 // apply runs one item through the mover, reporting the server's per-object
-// acknowledgements as they arrive.
-func (c *Copy) apply(ctx context.Context, rep Reporter, it CopyItem, dstKey string) (int, error) {
-	progress := func(done, total int, key string) {
+// acknowledgements as they arrive. It returns the count and the destination
+// keys written.
+func (c *Copy) apply(ctx context.Context, rep Reporter, it CopyItem, dstKey string) (int, []string, error) {
+	var keys []string
+	progress := func(done, total int, key string) { // serialized by the model
+		if c.Move {
+			keys = append(keys, key)
+		}
 		rep.Progress(Progress{
 			Items:      done,
 			TotalItems: total,
@@ -256,9 +247,11 @@ func (c *Copy) apply(ctx context.Context, rep Reporter, it CopyItem, dstKey stri
 		})
 	}
 	if c.Move {
-		return c.Mover.MoveKeys(ctx, c.SrcBucket, c.DstBucket, it.SrcKey, dstKey, it.IsFolder, c.Skip, progress)
+		n, err := c.Mover.MoveKeys(ctx, c.SrcBucket, c.DstBucket, it.SrcKey, dstKey, it.IsFolder, c.Skip, progress)
+		return n, keys, err
 	}
-	return c.Mover.CopyKeys(ctx, c.SrcBucket, c.DstBucket, it.SrcKey, dstKey, it.IsFolder, c.Skip, progress)
+	n, err := c.Mover.CopyKeys(ctx, c.SrcBucket, c.DstBucket, it.SrcKey, dstKey, it.IsFolder, c.Skip, progress)
+	return n, nil, err
 }
 
 // withRetry stamps the result with an operation covering exactly the items that

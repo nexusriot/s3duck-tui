@@ -4,28 +4,17 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
-	"time"
 
-	"github.com/dustin/go-humanize"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 
 	cfg "github.com/nexusriot/s3duck-tui/internal/config"
-	"github.com/nexusriot/s3duck-tui/internal/jobs"
 	"github.com/nexusriot/s3duck-tui/internal/model"
+	"github.com/nexusriot/s3duck-tui/internal/ops"
 	"github.com/nexusriot/s3duck-tui/internal/profile"
-	"github.com/nexusriot/s3duck-tui/internal/ui/flows"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
 )
-
-// crossOp is one object to move between profiles: an absolute source key and
-// the absolute destination key it lands on.
-type crossOp struct {
-	SrcKey string
-	DstKey string
-	Size   int64
-}
 
 // crossDstKey maps a source key onto the destination prefix, keeping the tail
 // relative to the source location — so copying the folder "photos/" from
@@ -194,288 +183,102 @@ func (c *Controller) pickCrossDestination(items []copyMoveItem, src *model.Model
 	}()
 }
 
-// removeSourceMarkers deletes the folder markers of a moved folder, in
-// DeleteObjects batches. DeleteKey is the wrong call for them: it refuses any
-// key ending in "/" — the guard that keeps a sync delete from turning into a
-// recursive prefix delete — so removing markers with it failed on every one,
-// the error was dropped, and a moved folder left its empty-folder markers
-// behind on the source.
-func removeSourceMarkers(ctx context.Context, src *model.Model, bucket *model.Object, markers []string) error {
-	if len(markers) == 0 {
-		return nil
-	}
-	return src.DeleteKeys(ctx, bucket, markers)
-}
-
-// runCrossCopy expands folders into concrete objects, then streams every
-// object through this process as a cancellable, backgroundable transfer job.
-// A copy never modifies the source. A move (between panes on different
-// profiles) deletes each source object once its copy has landed — that one
-// key, nothing else — and the folder markers of a moved folder only when
-// every object in the run made it.
+// runCrossCopy expands folders into concrete objects, asks about what they
+// would replace, and hands the list to the shared runner as an ops.CrossCopy:
+// every object is streamed through this process. A copy never modifies the
+// source; a move (between panes on different profiles) removes what it copied.
 func (c *Controller) runCrossCopy(items []copyMoveItem, src *model.Model, srcBucket *model.Object, srcPrefix string, dst *model.Model, dstProfileName, dstBucketName, dstPrefix string, isMove bool) {
-	ctx, cancel := context.WithCancel(context.Background())
-	name := dstBucketName
-	dstBucket := &model.Object{Key: &name, Ot: model.Bucket}
-
-	kind := "xcopy"
+	title := "Copy to profile"
 	if isMove {
-		kind = "xmove"
+		title = "Move to profile"
 	}
-	job := c.queue.Add(kind, fmt.Sprintf("%s/%s → %s:%s/%s",
-		*srcBucket.Key, srcPrefix, dstProfileName, dstBucketName, dstPrefix), 0, 0, cancel)
-
-	var lay *shell.Layer
-	progress := tview.NewModal().
-		SetText("Preparing cross-profile copy...\n").
-		AddButtons([]string{"Background", "Cancel"}).
-		SetDoneFunc(func(_ int, buttonLabel string) {
-			switch buttonLabel {
-			case "Background":
-				job.SetBackgrounded()
-			default:
-				cancel()
-			}
-			lay.Close()
-		})
-	lay = c.pushRaw(progress)
-
+	dstBucket := model.BucketObject(dstBucketName)
+	workers := c.transferWorkers()
+	wait, _, ctx, cancel := c.cancellableWait("Listing what to transfer...")
 	go func() {
-		// The destination bucket's region matters only on AWS; RefreshClient
-		// is fail-safe and keeps the client usable on error.
-		if err := dst.RefreshClient(&name); err != nil {
-			c.error("Failed to resolve destination region", err)
-		}
-
-		// Expand folders into concrete operations.
-		var ops []crossOp
-		var markers []string // folder markers a move removes at the end
-		var total int64
-		for _, it := range items {
-			if !it.isFolder {
-				ops = append(ops, crossOp{
-					SrcKey: it.srcKey,
-					DstKey: crossDstKey(srcPrefix, dstPrefix, it.srcKey),
-					Size:   it.size,
-				})
-				total += it.size
-				continue
+		defer cancel()
+		list, markers, err := expandCross(ctx, items, src, srcBucket, srcPrefix, dstPrefix)
+		var conflicts []string
+		if err == nil && len(list) > 0 {
+			// The same guard the same-endpoint copies get: say what would be
+			// replaced on the other profile before replacing it.
+			keys := make([]string, 0, len(list))
+			for _, it := range list {
+				keys = append(keys, it.DstKey)
 			}
-			objs, err := src.ListObjects(ctx, it.srcKey, srcBucket)
-			if err != nil {
-				c.shell.Do(lay.Close)
-				// A Cancel during expansion is the user's decision, not a
-				// failure: reported as one, a backgrounded job rang the bell
-				// with a ✗ notice for something nobody did wrong.
-				if ctx.Err() != nil {
-					c.queue.Finish(job, true, 0)
+			if conflicts, err = dst.Conflicts(ctx, dstBucket, keys); err != nil {
+				err = fmt.Errorf("checking the destination: %w", err)
+			}
+		}
+		canceled := ctx.Err() != nil
+		c.shell.Do(func() {
+			wait.Close()
+			start := func(skip map[string]bool) {
+				kept := list[:0:0]
+				for _, it := range list {
+					if !skip[it.DstKey] {
+						kept = append(kept, it)
+					}
+				}
+				if len(kept) == 0 {
+					c.success("Nothing to copy: every object was skipped")
 					return
 				}
-				c.queue.Finish(job, false, 1)
-				c.error(fmt.Sprintf("Listing %s failed", it.srcKey), err)
-				return
-			}
-			for _, o := range objs {
-				if o.Key != nil && strings.HasSuffix(*o.Key, "/") {
-					markers = append(markers, *o.Key)
-					continue
+				if len(kept) < len(list) {
+					markers = nil // the folders stay, with what was kept
 				}
-				if o.Key == nil {
-					continue
-				}
-				ops = append(ops, crossOp{
-					SrcKey: *o.Key,
-					DstKey: crossDstKey(srcPrefix, dstPrefix, *o.Key),
-					Size:   o.Size,
+				c.runner().Start(&ops.CrossCopy{
+					Move: isMove,
+					Title: fmt.Sprintf("%s/%s → %s:%s/%s",
+						*srcBucket.Key, srcPrefix, dstProfileName, dstBucketName, dstPrefix),
+					Items: kept, Markers: markers,
+					Store:   ops.ModelCross{Src: src, Dst: dst, SrcBucket: srcBucket, DstBucket: dstBucket},
+					Workers: workers, Gate: c.queue,
 				})
-				total += o.Size
 			}
-		}
-		if len(ops) == 0 {
-			c.queue.Finish(job, false, 0)
-			c.shell.Do(lay.Close)
-			c.error("Copy to profile", fmt.Errorf("nothing to copy"))
-			return
-		}
-
-		// The same guard the same-endpoint copies get: say what would be
-		// replaced on the other profile before replacing it. Asked from here
-		// rather than up front because only now are the folders expanded into
-		// the concrete keys this would land on.
-		dstKeys := make([]string, 0, len(ops))
-		for _, op := range ops {
-			dstKeys = append(dstKeys, op.DstKey)
-		}
-		conflicts, cErr := dst.Conflicts(ctx, dstBucket, dstKeys)
-		if cErr != nil {
-			c.shell.Do(lay.Close)
-			if ctx.Err() != nil { // cancelled during the probe, as above
-				c.queue.Finish(job, true, 0)
-				return
-			}
-			c.queue.Finish(job, false, 1)
-			c.error("Copy to profile", fmt.Errorf("checking the destination: %w", cErr))
-			return
-		}
-		if len(conflicts) > 0 {
-			skip, proceed := c.askOverwriteBlocking("Copy to profile", conflicts, len(dstKeys))
-			if !proceed {
-				cancel()
-				c.queue.Finish(job, true, 0)
-				c.shell.Do(lay.Close)
-				return
-			}
-			if len(skip) > 0 {
-				kept, keptTotal := ops[:0:0], int64(0)
-				for _, op := range ops {
-					if skip[op.DstKey] {
-						continue
+			switch {
+			case canceled: // the user's decision, not a failure
+			case err != nil:
+				c.error(title, err)
+			case len(list) == 0:
+				c.error(title, fmt.Errorf("nothing to copy"))
+			case len(conflicts) > 0:
+				c.askOverwriteRemote(title, conflicts, len(list), func(skip map[string]bool, ok bool) {
+					if ok {
+						start(skip)
 					}
-					kept = append(kept, op)
-					keptTotal += op.Size
-				}
-				ops, total = kept, keptTotal
-			}
-		}
-		if len(ops) == 0 {
-			c.queue.Finish(job, false, 0)
-			c.shell.Do(lay.Close)
-			c.success("Nothing to copy: every object was skipped")
-			return
-		}
-		job.SetTotals(total, len(ops))
-
-		job.SetStatus(jobs.Queued)
-		if !c.queue.Acquire(ctx) {
-			// cancelled before a transfer slot came free
-			c.queue.Finish(job, true, 0)
-			c.shell.Do(lay.Close)
-			return
-		}
-		// Release the slot however this goroutine ends.
-		defer c.queue.Release()
-		job.SetStatus(jobs.Running)
-
-		start := time.Now()
-		var mu sync.Mutex
-		var lastDraw time.Time
-		var doneBytes int64
-		var failed []string
-		okCount := 0
-		canceled := false
-
-		draw := func(i int, op crossOp, fileDone int64) {
-			mu.Lock()
-			n := doneBytes + fileDone
-			now := time.Now()
-			throttled := now.Sub(lastDraw) < 100*time.Millisecond
-			if !throttled {
-				lastDraw = now
-			}
-			mu.Unlock()
-
-			job.SetProgress(n, i)
-			if job.IsBackgrounded() || throttled {
-				return
-			}
-			pct := 0.0
-			if total > 0 {
-				pct = float64(n) / float64(total) * 100
-			}
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf(
-					"Copying to %s\n%d/%d object(s)\n%s/%s (%.1f%%)\n%s\n%s",
-					tview.Escape(dstProfileName), i, len(ops),
-					humanize.IBytes(uint64(n)), humanize.IBytes(uint64(total)), pct,
-					flows.ByteRateETA(n, total, time.Since(start)),
-					tview.Escape(op.SrcKey),
-				))
-			})
-		}
-
-	loop:
-		for i, op := range ops {
-			select {
-			case <-ctx.Done():
-				canceled = true
-				break loop
+				})
 			default:
+				start(nil)
 			}
-
-			draw(i, op, 0)
-			err := model.CrossCopy(ctx, src, srcBucket, op.SrcKey, dst, dstBucket, op.DstKey,
-				func(written, _ int64) { draw(i, op, written) })
-			if err != nil {
-				failed = append(failed, fmt.Sprintf("%s: %v", op.SrcKey, err))
-				continue
-			}
-			if isMove {
-				// The copy is on the other side; only now may the source go.
-				if err := src.DeleteKey(ctx, op.SrcKey, srcBucket); err != nil {
-					failed = append(failed, fmt.Sprintf("%s: copied, but the source was not deleted: %v", op.SrcKey, err))
-					continue
-				}
-			}
-			okCount++
-			mu.Lock()
-			doneBytes += op.Size
-			mu.Unlock()
-			job.SetProgress(doneBytes, i+1)
-		}
-
-		if isMove && !canceled && len(failed) == 0 {
-			if err := removeSourceMarkers(context.Background(), src, srcBucket, markers); err != nil {
-				failed = append(failed, fmt.Sprintf("folder markers: copied, but not removed from the source: %v", err))
-			}
-		}
-		verb := "copy"
-		if isMove {
-			verb = "move"
-		}
-		c.logActivity("Cross-profile %s → %s: %d ok, %d failed (%s)",
-			verb, dstProfileName, okCount, len(failed), humanize.IBytes(uint64(doneBytes)))
-		if isMove {
-			go c.updateList() // the source side changed under the user
-		}
-		c.queue.Finish(job, canceled, len(failed))
-
-		if canceled || job.IsBackgrounded() {
-			return
-		}
-
-		c.shell.Do(func() {
-			// Re-check ON the UI goroutine — a Background press racing the
-			// completion may have removed the page; focusing a detached modal
-			// routes every key into an invisible widget.
-			if job.IsBackgrounded() || !lay.IsOpen() {
-				return
-			}
-			noun, done := "copy", "Copied"
-			if isMove {
-				noun, done = "move", "Moved"
-			}
-			status := fmt.Sprintf("Cross-profile %s complete.", noun)
-			if len(failed) > 0 {
-				status = fmt.Sprintf("Cross-profile %s finished with errors.", noun)
-			}
-			msg := fmt.Sprintf("%s\n\n%s: %d\nFailed: %d\nTransferred: %s",
-				status, done, okCount, len(failed), humanize.IBytes(uint64(doneBytes)))
-			for i, f := range failed {
-				if i == 8 {
-					msg += fmt.Sprintf("\n  ...and %d more", len(failed)-8)
-					break
-				}
-				msg += "\n  - " + f
-			}
-			msg += "\n\nPress Done to return."
-
-			progress.ClearButtons()
-			progress.SetText(tview.Escape(msg))
-			progress.AddButtons([]string{"Done"})
-			progress.SetDoneFunc(func(_ int, _ string) { lay.Close() })
-			c.view.App.SetFocus(progress)
 		})
 	}()
+}
+
+// expandCross resolves the marked items into objects, and the folder markers
+// among them, which a move removes at the end.
+func expandCross(ctx context.Context, items []copyMoveItem, src *model.Model, srcBucket *model.Object, srcPrefix, dstPrefix string) (list []ops.CrossItem, markers []string, err error) {
+	for _, it := range items {
+		if !it.isFolder {
+			list = append(list, ops.CrossItem{SrcKey: it.srcKey, DstKey: crossDstKey(srcPrefix, dstPrefix, it.srcKey), Size: it.size})
+			continue
+		}
+		objs, err := src.ListObjects(ctx, it.srcKey, srcBucket)
+		if err != nil {
+			return nil, nil, fmt.Errorf("listing %s: %w", it.srcKey, err)
+		}
+		for _, o := range objs {
+			key := aws.ToString(o.Key)
+			switch {
+			case key == "":
+			case strings.HasSuffix(key, "/"):
+				markers = append(markers, key)
+			default:
+				list = append(list, ops.CrossItem{SrcKey: key, DstKey: crossDstKey(srcPrefix, dstPrefix, key), Size: aws.ToInt64(o.Size)})
+			}
+		}
+	}
+	return list, markers, nil
 }
 
 // escapeCloses is the shared Esc handler for one-off forms. It takes the

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	s3t "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/dustin/go-humanize"
 	"github.com/gdamore/tcell/v2"
@@ -25,10 +26,12 @@ import (
 	"github.com/nexusriot/s3duck-tui/internal/jobs"
 	"github.com/nexusriot/s3duck-tui/internal/model"
 	"github.com/nexusriot/s3duck-tui/internal/ops"
+	"github.com/nexusriot/s3duck-tui/internal/profile"
 	"github.com/nexusriot/s3duck-tui/internal/session"
 	"github.com/nexusriot/s3duck-tui/internal/ui/flows"
 	"github.com/nexusriot/s3duck-tui/internal/ui/screens"
 	"github.com/nexusriot/s3duck-tui/internal/ui/shell"
+	"github.com/nexusriot/s3duck-tui/internal/ui/term"
 	"github.com/nexusriot/s3duck-tui/internal/ui/theme"
 	"github.com/nexusriot/s3duck-tui/internal/ui/widgets"
 	"github.com/nexusriot/s3duck-tui/internal/usercmd"
@@ -65,10 +68,14 @@ func (s sortKey) next() sortKey {
 func (c *Controller) selectedCount() int { return c.pane().SelectedCount() }
 
 type Controller struct {
-	view *widgets.View
+	// keyring opens the store secret keys are kept in; nil is the system's.
+	keyring func() (profile.Store, error)
+	view    *widgets.View
 	// theme is the palette the screen draws through (see themes.go);
 	// themeErr an unknown --theme / S3DUCK_THEME, reported by ValidateLaunch,
 	// and themeWarnings what theme.json asked for that could not be used.
+	settings    cfg.Settings
+	access      accessLines
 	theme       theme.Theme
 	themeScreen *theme.Screen // nil until Run; the switcher swaps its palette
 	// commands are the user's own commands (commands.json, see commands.go).
@@ -245,11 +252,18 @@ func NewController(opts cli.Options) *Controller {
 	c.commands, cmdWarnings = usercmd.Load(usercmd.Path(params.HomeDir))
 	c.keys.warnings = append(c.keys.warnings, cmdWarnings...)
 	c.keys.bindCommands(c.commands)
+	var settingsErr error
+	if c.settings, settingsErr = cfg.LoadSettings(cfg.SettingsPath(params.HomeDir)); settingsErr != nil {
+		c.keys.warnings = append(c.keys.warnings, settingsErr.Error())
+	}
 	c.theme, c.themeWarnings, c.themeErr = theme.Resolve(opts.Theme, theme.Path(params.HomeDir))
 	c.auditPath = AuditPath(params.HomeDir)
 	c.restores = loadRestoreTracker(RestoresPath(params.HomeDir))
 	c.wireFilter(v.PaneFilter(0))
 	c.wireFilter(v.PaneFilter(1))
+	if opts.Mouse || c.settings.Mouse {
+		c.enableMouse()
+	}
 	return c
 }
 
@@ -270,11 +284,7 @@ func (c *Controller) runner() *flows.Runner {
 		Done:         func() { go c.updateList() },
 		CopyText:     u.CopyToClipboard,
 		ExportFailures: func(name string, failures []ops.Failure) (string, error) {
-			res := newOpResult(name)
-			for _, f := range failures {
-				res.fail(retryItem{label: f.Label}, f.Err)
-			}
-			return res.writeFailureReport(c.resolveDownloadDir(), time.Now())
+			return writeFailureReport(name, failures, c.resolveDownloadDir(), time.Now())
 		},
 	}
 	return c.run
@@ -563,7 +573,7 @@ func (c *Controller) Delete() {
 			}
 			for _, o := range objs {
 				targets[i].objects++
-				targets[i].bytes += o.Size
+				targets[i].bytes += aws.ToInt64(o.Size)
 			}
 		}
 
@@ -591,162 +601,41 @@ func (c *Controller) Delete() {
 	}()
 }
 
-// runDelete executes the confirmed deletes sequentially behind a progress
-// modal, then refreshes the listing and reports any failures.
+// runDelete hands the confirmed targets to the shared runner. On a safe-delete
+// profile they move under the trash prefix instead of going for good.
 func (c *Controller) runDelete(targets []deleteTarget, bucket *model.Object) {
-	// Capture the pane alongside the bucket: a Tab mid-delete must not make
-	// the selection bookkeeping land in the other pane.
+	// The pane is captured here, on the UI goroutine: a Tab mid-delete must
+	// not make the selection bookkeeping land in the other pane.
 	pane := c.pane()
-	// A folder delete lists recursively before it removes anything, so a
-	// delete over a big prefix is long enough to want out of. Cancelling
-	// stops before the next target: the ones already removed are reported,
-	// not silently forgotten.
-	lay, progress, ctx, cancel := c.cancellableWait("Deleting...")
-
-	mdl := c.model
-	trash := c.trashPrefix()
-	go func() {
-		defer cancel()
-		res := newOpResult("Delete")
-		canceled := false
-
-		// Marked files (not folders, not buckets, not a trash move) go out in
-		// DeleteObjects batches of a thousand rather than one request each;
-		// a failure is still reported against its own key.
-		batched := map[string]bool{}
-		if trash == "" {
-			var keys []string
-			for _, t := range targets {
-				if !t.isBucket && !t.isFolder {
-					keys = append(keys, t.key)
-				}
-			}
-			if len(keys) > 1 {
-				c.shell.Do(func() {
-					progress.SetText(fmt.Sprintf("Deleting\n%d files", len(keys)))
-				})
-				errs := mdl.DeleteKeysEach(ctx, bucket, keys)
-				for _, t := range targets {
-					if t.isBucket || t.isFolder {
-						continue
-					}
-					batched[t.key] = true
-					if err, bad := errs[t.key]; bad {
-						res.fail(retryItem{label: t.key, target: t}, err)
-						continue
-					}
-					res.ok()
-					pane.Unselect(t.name)
-				}
-			}
-		}
-
-		// The same for safe delete: marked files are copied into the trash
-		// side by side and their sources removed in one batch, instead of a
-		// copy and a delete request per file, one file at a time. Files
-		// already in the trash go for real, as trashTarget does.
-		if trash != "" {
-			var moves []model.FileMove
-			var purge []string
-			stamp := trashStamp(time.Now())
-			for _, t := range targets {
-				switch {
-				case t.isBucket || t.isFolder:
-				case isTrashed(trash, t.key):
-					purge = append(purge, t.key)
-				default:
-					size := model.SizeUnknown
-					if t.sized {
-						size = t.bytes
-					}
-					moves = append(moves, model.FileMove{Src: t.key, Dst: trashKeyFor(trash, stamp, t.key), Size: size})
-				}
-			}
-			if len(moves)+len(purge) > 1 {
-				c.shell.Do(func() {
-					progress.SetText(fmt.Sprintf("Deleting\n%d files", len(moves)+len(purge)))
-				})
-				errs := mdl.MoveFilesEach(ctx, bucket, moves)
-				for k, err := range mdl.DeleteKeysEach(ctx, bucket, purge) {
-					errs[k] = err
-				}
-				for _, t := range targets {
-					if t.isBucket || t.isFolder {
-						continue
-					}
-					batched[t.key] = true
-					if err, bad := errs[t.key]; bad {
-						res.fail(retryItem{label: t.key, target: t}, err)
-						continue
-					}
-					res.ok()
-					pane.Unselect(t.name)
-				}
-			}
-		}
-
-		for i, t := range targets {
-			if ctx.Err() != nil {
-				canceled = true
-				break
-			}
-			if batched[t.key] && !t.isBucket && !t.isFolder {
-				continue
-			}
-			i, t := i, t
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf("Deleting\n%d/%d\n%s", i+1, len(targets), tview.Escape(t.key)))
-			})
-
-			var err error
-			switch {
-			case t.isBucket:
-				// The confirm promised the bucket's objects would go, and S3
-				// only deletes empty buckets — so empty it first.
-				name := t.key
-				b := &model.Object{Key: &name, Ot: model.Bucket}
-				if err = mdl.EmptyBucket(ctx, b); err == nil {
-					err = mdl.DeleteBucket(&name)
-				}
-			case trash != "":
-				// Safe delete: move the object (or the whole prefix) under the
-				// profile's trash prefix instead of removing it.
-				err = c.trashTarget(ctx, mdl, bucket, t, trash)
-			default:
-				key := t.key
-				err = mdl.Delete(ctx, &key, bucket)
-			}
-			if err != nil {
-				res.fail(retryItem{label: t.key, target: t}, err)
-				continue
-			}
-			res.ok()
-
-			// Drop the deleted item from the selection set so the
-			// "Selected: N" count and markers stay accurate.
-			pane.Unselect(t.name)
-		}
-
-		verb := "Delete"
-		if trash != "" {
-			verb = "Trash"
-		}
-		c.logActivity("%s: %d ok, %d failed", verb, res.okCount, len(res.failures))
-		c.reportOpResult(lay, progress, res, canceled, func(items []retryItem) {
-			retry := make([]deleteTarget, 0, len(items))
-			for _, it := range items {
-				if t, ok := it.target.(deleteTarget); ok {
-					retry = append(retry, t)
-				}
-			}
-			if len(retry) > 0 {
-				c.runDelete(retry, bucket)
-			}
-		})
-
-		c.updateList()
+	op := deleteOp(c.model, bucket, targets, c.trashPrefix())
+	op.OnDeleted = func(name string) {
+		// Off the selection, so "Selected: N" and the markers stay right.
+		pane.Unselect(name)
 		c.clearDetailsIfNoSelection()
-	}()
+	}
+	c.runner().Start(op)
+}
+
+// deleteOp builds the delete, trash routing included.
+func deleteOp(mdl *model.Model, bucket *model.Object, targets []deleteTarget, trash string) *ops.Delete {
+	op := &ops.Delete{Bucket: bucket, Deleter: mdl}
+	for _, t := range targets {
+		op.Items = append(op.Items, ops.DeleteItem{Name: t.name, Key: t.key, IsFolder: t.isFolder, IsBucket: t.isBucket,
+			Size: t.bytes, SizeKnown: t.sized})
+	}
+	if trash != "" {
+		stamp := trashStamp(time.Now())
+		op.TrashKey = func(key string) string {
+			// Deleting something already in the trash removes it for real:
+			// otherwise the trash could never be emptied, and each attempt
+			// would nest a deeper copy of it inside itself.
+			if isTrashed(trash, key) {
+				return ""
+			}
+			return trashKeyFor(trash, stamp, key)
+		}
+	}
+	return op
 }
 
 // resolveDownloadDir returns the destination directory for downloads,
@@ -1180,7 +1069,7 @@ func (c *Controller) listChrome() (title, fText string) {
 		}
 		if f := c.pane().Filter(); f != "" {
 			m := mustMatcher(f)
-			title = fmt.Sprintf("%s  [yellow]filter:%s (%s)", title, f, m.matchLabel())
+			title = fmt.Sprintf("%s  [yellow]filter:%s (%s)", title, tview.Escape(f), tview.Escape(m.matchLabel()))
 		}
 		return title, localBrowseHelp()
 	}
@@ -1200,7 +1089,7 @@ func (c *Controller) listChrome() (title, fText string) {
 		if m.broken() {
 			colour = "red"
 		}
-		title = fmt.Sprintf("%s  [%s]filter:%s (%s)", title, colour, f, m.matchLabel())
+		title = fmt.Sprintf("%s  [%s]filter:%s (%s)", title, colour, tview.Escape(f), tview.Escape(m.matchLabel()))
 	}
 	title = fmt.Sprintf("%s  [blue]%s", title, sortLabel(c.getSort()))
 	fText = fmt.Sprintf("[::b][↓,↑][::-]D/U [::b][Ent/Bck][::-]L/U %s[::b][/][::-]Filter [::b][Del[][::-]Delete [::b][Ctrl+N][::-]Create [::b][Ctrl+P][::-]Profiles [::b][Ctrl+L][::-]Properties [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit", suff)
@@ -1246,8 +1135,7 @@ func (c *Controller) Refresh() {
 	go c.updateList()
 }
 
-// filterSortObjects returns the objects whose display name (o.Key) contains
-// filter (case-insensitive), ordered by the given sort key. Folders/buckets
+// filterSortObjects returns the objects the filter query lets through, ordered by the given sort key. Folders/buckets
 // always come before files regardless of the key or direction, so the listing
 // keeps its navigable shape. An empty filter returns every object. The input
 // slice is not mutated.
@@ -1262,7 +1150,7 @@ func filterSortObjects(objs []*model.Object, filter string, key sortKey, desc bo
 		if o == nil || o.Key == nil {
 			continue
 		}
-		if !m.empty() && !m.match(*o.Key) {
+		if !m.empty() && !m.matchObject(o) {
 			continue
 		}
 		out = append(out, o)
@@ -1434,7 +1322,7 @@ func (c *Controller) Up() {
 }
 
 // cancelAndQuit cancels every running transfer, waits (bounded) for each to
-// remove its temp file and abort its multipart upload, then stops the app. It
+// clean up (or keep what it can resume), then stops the app. It
 // must run on the UI goroutine: the panes are saved as the user left them.
 func (c *Controller) cancelAndQuit() {
 	c.quitting = true
@@ -1524,7 +1412,7 @@ const quitCleanupWait = 15 * time.Second
 
 // quitWithJobsText is the question quitting asks while transfers run.
 func quitWithJobsText(n int) string {
-	return fmt.Sprintf("%d transfer(s) still running.\n\nQuit anyway? They will be cancelled: partial files are removed and unfinished uploads aborted, so nothing half-written is left behind.", n)
+	return fmt.Sprintf("%d transfer(s) still running.\n\nQuit anyway? They will be cancelled. Large ones (downloads from 8 MiB, uploads from 64 MiB) go on from where they stopped the next time; the rest leave nothing behind.", n)
 }
 
 func (c *Controller) create(isBucket bool) {
@@ -1549,7 +1437,7 @@ func (c *Controller) create(isBucket bool) {
 		disableBool = false
 	}
 
-	cForm := c.view.NewCreateForm(fmt.Sprintf("Create %s", oTp), disableBool)
+	cForm := c.view.NewCreateForm(fmt.Sprintf("Create %s", oTp), disableBool, cmdl.Region())
 	cForm.AddButton("Save", func() {
 		var err error
 		name := cForm.GetFormItem(0).(*tview.InputField).GetText()
@@ -1571,7 +1459,8 @@ func (c *Controller) create(isBucket bool) {
 		restore := name
 		if isBucket {
 			public := cForm.GetFormItem(1).(*tview.Checkbox).IsChecked()
-			err = cmdl.CreateBucket(&name, public)
+			region := cForm.GetFormItemByLabel(widgets.FieldCreateRegion).(*tview.InputField).GetText()
+			err = cmdl.CreateBucket(&name, region, public)
 		} else {
 			key := path.Join(c.pane().Path(), name) + "/"
 			err = cmdl.CreateFolder(&key, c.pane().Bucket())
@@ -1594,7 +1483,11 @@ func (c *Controller) create(isBucket bool) {
 	})
 
 	cForm.SetInputCapture(escapeCloses(&lay))
-	lay = c.pushModal(cForm, 65, 9)
+	height := 9
+	if isBucket {
+		height += 2
+	}
+	lay = c.pushModal(cForm, 65, height)
 }
 
 func (c *Controller) Create() {
@@ -1731,7 +1624,16 @@ func (c *Controller) renameSingle() {
 			plannedCopyKeys(mdl, bucket, bucket, []copyMoveItem{item}, c.pane().Path()),
 			func(skip map[string]bool) {
 				go func() {
-					n, err := mdl.MoveKeys(context.Background(), bucket, bucket, srcKey, dstKey, isFolder, skip, nil)
+					var keys []string
+					n, err := mdl.MoveKeys(context.Background(), bucket, bucket, srcKey, dstKey, isFolder, skip,
+						func(_, _ int, key string) { keys = append(keys, key) })
+					if n > 0 && (err == nil || isFolder) {
+						moved := ops.Transfer{SrcBucket: bucket, DstBucket: bucket, SrcKey: srcKey, DstKey: dstKey, IsFolder: isFolder}
+						if isFolder {
+							moved.Keys = keys
+						}
+						c.setUndo(&undoOp{items: invertOps([]ops.Transfer{moved}), desc: "rename " + short, mdl: mdl})
+					}
 					if err != nil {
 						c.error("Rename failed", err)
 						return
@@ -1740,11 +1642,6 @@ func (c *Controller) renameSingle() {
 						c.success("Nothing renamed")
 						return
 					}
-					c.setUndo(&undoOp{
-						items: invertOps([]transferPair{{srcBucket: bucket, dstBucket: bucket, srcKey: srcKey, dstKey: dstKey, isFolder: isFolder, skip: skip}}),
-						desc:  "rename " + short,
-						mdl:   mdl,
-					})
 					c.logActivity("renamed %s → %s", short, newName)
 					// A mark on the old name would now point at nothing, and
 					// marks take priority over the cursor for every action.
@@ -1953,132 +1850,37 @@ func keepUnskippedRenames(ops []renameOp, skip map[string]bool) []renameOp {
 	return kept
 }
 
-// runBatchRename executes the resolved rename operations behind a cancellable
-// progress modal (server-side copy + delete per item).
-func (c *Controller) runBatchRename(ops []renameOp, skip map[string]bool) {
-	// lay is assigned below; every handler here runs after that.
-	var lay *shell.Layer
-	ctx, cancel := context.WithCancel(context.Background())
-	progress := tview.NewModal().
-		SetText("Starting rename...\n").
-		AddButtons([]string{"Cancel"}).
-		SetDoneFunc(func(_ int, _ string) {
-			cancel()
-			lay.Close()
-		})
-	lay = c.pushRaw(progress)
-
-	// The pane is captured here, on the UI goroutine, for the same reason as
-	// the bucket: the worker below must not read c.active.
+// runBatchRename hands the resolved renames to the shared runner.
+func (c *Controller) runBatchRename(renames []renameOp, skip map[string]bool) {
+	// Captured on the UI goroutine; the callback below runs on another.
 	pane := c.pane()
-	bucket := pane.Bucket()
+	bucket, scope := pane.Bucket(), pane.ScopeKey()
 	mdl := c.model
-	go func() {
-		// failures keep the item descriptor, so the report can re-run exactly
-		// the ones that failed instead of the whole selection.
-		var failed []opFailure
-		var moved []transferPair
-		okCount := 0
-		canceled := false
-
-		// The files are renamed together: copied in parallel, their old names
-		// removed in one DeleteObjects batch. planBatchRename has already
-		// refused duplicate targets and a target that is another item's
-		// source, so no two of these touch the same key. Skipped files were
-		// dropped before this (keepUnskippedRenames).
-		batched := map[int]bool{}
-		var files []model.FileMove
-		for i, op := range ops {
-			if !op.isFolder {
-				batched[i] = true
-				files = append(files, model.FileMove{Src: op.srcKey, Dst: op.dstKey, Size: op.size})
-			}
-		}
-		if len(files) < 2 {
-			batched = nil
-		} else {
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf("Renaming\n%d files", len(files)))
-			})
-			errs := mdl.TransferFiles(ctx, bucket, bucket, files, true, nil)
-			for i, op := range ops {
-				if !batched[i] {
-					continue
-				}
-				if err, bad := errs[op.srcKey]; bad {
-					if ctx.Err() != nil {
-						canceled = true
-						continue
-					}
-					failed = append(failed, opFailure{item: retryItem{label: op.label, target: op}, err: err})
-					continue
-				}
-				okCount++
-				moved = append(moved, transferPair{srcBucket: bucket, dstBucket: bucket, srcKey: op.srcKey, dstKey: op.dstKey, skip: skip,
-					size: op.size, sized: op.size != model.SizeUnknown})
-			}
-		}
-
-	loop:
-		for i, op := range ops {
-			if batched[i] {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				canceled = true
-				break loop
-			default:
-			}
-			// Separate names, deliberately: `n, err :=` below would ASSIGN to an
-			// `n` declared here (same scope, only err is new), so the queued
-			// closure — which the UI goroutine runs later — would read the
-			// object count MoveKeys returned instead of the index. A wrong
-			// number on screen, and a data race on every item but the last.
-			idx, label := i+1, op.label
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf("Renaming %d/%d\n%s", idx, len(ops), tview.Escape(label)))
-			})
-			written, err := mdl.MoveKeys(ctx, bucket, bucket, op.srcKey, op.dstKey, op.isFolder, skip, nil)
-			if err != nil {
-				failed = append(failed, opFailure{item: retryItem{label: op.label, target: op}, err: err})
-				continue
-			}
-			if written == 0 {
-				// Every object under this op was kept, so nothing moved.
-				// Recording it would put an undo entry on the stack whose
-				// destination does not exist.
-				continue
-			}
-			okCount++
-			moved = append(moved, transferPair{srcBucket: bucket, dstBucket: bucket, srcKey: op.srcKey, dstKey: op.dstKey, isFolder: op.isFolder, skip: skip})
-		}
-
-		if len(moved) > 0 {
-			c.setUndo(&undoOp{items: invertOps(moved), desc: fmt.Sprintf("batch rename of %d item(s)", len(moved)), mdl: mdl})
-			c.logActivity("batch renamed %d item(s)", len(moved))
-		}
-
-		if canceled {
-			c.updateList()
-			return
-		}
-		pane.ClearSelected()
-
-		res := &opResult{name: "Rename", okCount: okCount, failures: failed}
-		c.reportOpResult(lay, progress, res, false, func(items []retryItem) {
-			again := make([]renameOp, 0, len(items))
-			for _, it := range items {
-				if op, ok := it.target.(renameOp); ok {
-					again = append(again, op)
-				}
-			}
-			if len(again) > 0 {
-				c.runBatchRename(again, skip)
-			}
+	op := &ops.PairMove{
+		Name: "Rename", Title: fmt.Sprintf("batch rename of %d item(s)", len(renames)),
+		Skip: skip, Mover: mdl,
+	}
+	for _, r := range renames {
+		op.Pairs = append(op.Pairs, ops.Transfer{
+			SrcBucket: bucket, DstBucket: bucket, SrcKey: r.srcKey, DstKey: r.dstKey, IsFolder: r.isFolder,
+			Size: r.size, SizeKnown: !r.isFolder && r.size != model.SizeUnknown,
 		})
-		c.updateList()
-	}()
+	}
+	// A retry adds to the undo entry of the run it retries, unless something
+	// else has been moved in between.
+	var all []ops.Transfer
+	var entry *undoOp
+	op.OnMoved = func(moved []ops.Transfer) {
+		if entry != nil && c.takeUndo() != entry {
+			all = nil
+		}
+		all = append(all, moved...)
+		entry = &undoOp{items: invertOps(all), desc: fmt.Sprintf("batch rename of %d item(s)", len(all)), mdl: mdl}
+		c.setUndo(entry)
+		// The marks name keys that are gone.
+		pane.ClearSelectedIn(scope)
+	}
+	c.runner().Start(op)
 }
 
 // copyMoveItem is one object queued for a copy/move: its display name (appended
@@ -2116,24 +1918,9 @@ type clipboard struct {
 	gen uint64
 }
 
-// transferPair is one src→dst object move (used for undo bookkeeping).
-type transferPair struct {
-	srcBucket, dstBucket *model.Object
-	srcKey, dstKey       string
-	isFolder             bool
-	// skip names destination keys this move leaves alone, in the same sense
-	// as MoveKeys' skip. For a recorded move it is the overwrite scan's
-	// answer; invertOps turns it into the undo's (see undoSkip).
-	skip map[string]bool
-	// size is a file's size when sized is set: the undo's copy back then
-	// needs no HEAD to choose its path.
-	size  int64
-	sized bool
-}
-
 // undoOp is a one-step undo: reverse moves (already inverted) plus a label.
 type undoOp struct {
-	items []transferPair
+	items []ops.Transfer
 	desc  string
 	// mdl is the client the move ran through. A backgrounded move (or a
 	// folder rename, which has no modal at all) can finish after a profile
@@ -2142,47 +1929,13 @@ type undoOp struct {
 	mdl *model.Model
 }
 
-// invertOps returns the reverse of each move (swap src/dst) so applying the
-// result undoes the originals.
-func invertOps(ops []transferPair) []transferPair {
-	out := make([]transferPair, len(ops))
-	for i, o := range ops {
-		out[i] = transferPair{
-			srcBucket: o.dstBucket, dstBucket: o.srcBucket,
-			srcKey: o.dstKey, dstKey: o.srcKey,
-			isFolder: o.isFolder,
-			skip:     undoSkip(o),
-			size:     o.size,
-			sized:    o.sized,
-		}
-	}
-	return out
-}
-
-// undoSkip is the skip set that reverses a folder move without touching what
-// the move left alone. A destination key the user chose to keep was never
-// written, so its source is still in place and the destination still holds
-// what was there before. Reversing the folder wholesale would copy that
-// pre-existing object over the kept source and then delete it — both of the
-// user's "keep" answers undone destructively. Mapping each kept destination
-// key back to its source key and skipping it leaves both where they are.
-//
-// A file move whose destination was kept is never recorded at all (nothing
-// moved), so only folders need this.
-func undoSkip(o transferPair) map[string]bool {
-	if !o.isFolder || len(o.skip) == 0 {
-		return nil
-	}
-	src, dst := model.NormalizePrefix(o.srcKey), model.NormalizePrefix(o.dstKey)
-	var out map[string]bool
-	for k := range o.skip {
-		if !strings.HasPrefix(k, dst) {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]bool)
-		}
-		out[src+strings.TrimPrefix(k, dst)] = true
+// invertOps returns the reverse of each move, so applying the result undoes
+// the originals: exactly the objects they wrote, and nothing the user chose to
+// keep or added since.
+func invertOps(moved []ops.Transfer) []ops.Transfer {
+	out := make([]ops.Transfer, len(moved))
+	for i, t := range moved {
+		out[i] = t.Inverse()
 	}
 	return out
 }
@@ -2199,15 +1952,10 @@ func (c *Controller) takeUndo() *undoOp {
 	return c.lastUndo
 }
 
-// undoRemainder is the part of op an undo run did not put back — the items
-// not in done — as an undo entry of its own, or nil when every item is back.
-func undoRemainder(op *undoOp, done map[int]bool) *undoOp {
-	var rest []transferPair
-	for i, it := range op.items {
-		if !done[i] {
-			rest = append(rest, it)
-		}
-	}
+// undoRemainder is the part of op an undo run did not put back, as an undo
+// entry of its own, or nil when everything is back.
+func undoRemainder(op *undoOp, moved []ops.Transfer) *undoOp {
+	rest := ops.Remaining(op.items, moved)
 	if len(rest) == 0 {
 		return nil
 	}
@@ -2434,7 +2182,7 @@ func (c *Controller) runCopyOrMove(isMove bool, title string, items []copyMoveIt
 	if isMove {
 		op.OnMoved = func(moved []ops.Transfer) {
 			c.setUndo(&undoOp{
-				items: invertOps(opsToTransferPairs(moved)),
+				items: invertOps(moved),
 				desc:  fmt.Sprintf("%s of %d item(s)", title, len(moved)),
 				mdl:   mdl,
 			})
@@ -2464,20 +2212,6 @@ func copyItemsToOps(items []copyMoveItem) []ops.CopyItem {
 	for _, it := range items {
 		out = append(out, ops.CopyItem{ShortName: it.shortName, SrcKey: it.srcKey, IsFolder: it.isFolder,
 			Size: it.size, SizeKnown: it.sized})
-	}
-	return out
-}
-
-// opsToTransferPairs is the inverse direction, for the undo ledger.
-func opsToTransferPairs(moved []ops.Transfer) []transferPair {
-	out := make([]transferPair, 0, len(moved))
-	for _, m := range moved {
-		out = append(out, transferPair{
-			srcBucket: m.SrcBucket, dstBucket: m.DstBucket,
-			srcKey: m.SrcKey, dstKey: m.DstKey, isFolder: m.IsFolder,
-			skip: m.Skip,
-			size: m.Size, sized: m.SizeKnown,
-		})
 	}
 	return out
 }
@@ -2632,141 +2366,25 @@ func (c *Controller) Undo() {
 	confirmLay = c.pushRaw(confirm)
 }
 
-// undoFiles moves the undo's files back in parallel, a bucket pair at a
-// time, with the sources removed in DeleteObjects batches — the reverse of a
-// batch rename or a multi-file move costs what the forward run did, not a
-// HEAD, a copy and a delete per file in sequence. A file the original move
-// skipped is left to the loop, which leaves it alone. It returns the indexes
-// it handled, the failures (as "key: error" lines) and how many went back.
-// The items of one undo never share a destination: they reverse a single run,
-// which wrote each key at most once.
-func undoFiles(ctx context.Context, mdl *model.Model, items []transferPair, done map[int]bool) (map[int]bool, []string, int) {
-	type pair struct{ src, dst string }
-	groups := map[pair][]int{}
-	for i, it := range items {
-		if it.isFolder || it.skip[it.dstKey] || it.srcBucket == nil || it.dstBucket == nil {
-			continue
-		}
-		k := pair{*it.srcBucket.Key, *it.dstBucket.Key}
-		groups[k] = append(groups[k], i)
-	}
-	handled := map[int]bool{}
-	var failed []string
-	ok := 0
-	for _, idx := range groups {
-		if len(idx) < 2 {
-			continue
-		}
-		files := make([]model.FileMove, 0, len(idx))
-		for _, i := range idx {
-			size := model.SizeUnknown
-			if items[i].sized {
-				size = items[i].size
-			}
-			files = append(files, model.FileMove{Src: items[i].srcKey, Dst: items[i].dstKey, Size: size})
-		}
-		first := items[idx[0]]
-		errs := mdl.TransferFiles(ctx, first.srcBucket, first.dstBucket, files, true, nil)
-		for _, i := range idx {
-			if err, bad := errs[items[i].srcKey]; bad {
-				if ctx.Err() != nil {
-					continue // cancelled: left for no one, as the loop would
-				}
-				failed = append(failed, fmt.Sprintf("%s: %v", items[i].srcKey, err))
-			} else {
-				ok++
-				done[i] = true
-			}
-			handled[i] = true
-		}
-	}
-	return handled, failed, ok
-}
-
-// runUndo applies the reverse moves behind a cancellable progress modal.
+// runUndo moves everything the entry names back where it was. There is no
+// overwrite question: undo has its own confirmation, and puts objects back
+// where they were moments ago.
 func (c *Controller) runUndo(op *undoOp) {
-	// lay is assigned below; every handler here runs after that.
-	var lay *shell.Layer
-	mdl := op.mdl
-	ctx, cancel := context.WithCancel(context.Background())
-	progress := tview.NewModal().
-		SetText("Undoing...\n").
-		AddButtons([]string{"Cancel"}).
-		SetDoneFunc(func(_ int, _ string) {
-			cancel()
-			lay.Close()
-		})
-	lay = c.pushRaw(progress)
-
-	go func() {
-		var failed []string
-		okCount := 0
-		done := map[int]bool{} // indexes of op.items put back
-		// Files go back together (see undoFiles); folders, and a lone file,
-		// one at a time below.
-		batched, bf, bok := undoFiles(ctx, mdl, op.items, done)
-		failed, okCount = append(failed, bf...), okCount+bok
-	loop:
-		for i, it := range op.items {
-			if batched[i] {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				break loop
-			default:
-			}
-			n := i + 1
-			line := it.srcKey
-			c.shell.Do(func() {
-				progress.SetText(fmt.Sprintf("Undoing %d/%d\n%s", n, len(op.items), tview.Escape(line)))
-			})
-			// No overwrite prompt here: undo has its own confirmation and puts
-			// objects back where they were moments ago. it.skip holds what the
-			// original move left alone, which must stay where it is.
-			if _, err := mdl.MoveKeys(ctx, it.srcBucket, it.dstBucket, it.srcKey, it.dstKey, it.isFolder, it.skip, nil); err != nil {
-				failed = append(failed, fmt.Sprintf("%s: %v", it.srcKey, err))
-				continue
-			}
-			okCount++
-			done[i] = true
-		}
-		// One-step undo, now consumed — except for what it could not put
-		// back (a failure, or a cancel before it got there): that stays on
-		// as the undo entry, so u retries exactly those instead of leaving
-		// them stranded at the destination with nothing to undo them.
-		rest := undoRemainder(op, done)
-		c.settleUndo(op, rest)
-		c.logActivity("undo %s: %d ok, %d failed", op.desc, okCount, len(failed))
-
-		c.shell.Do(func() {
-			// Cancel closed the modal; focusing it now would strand the
-			// keyboard on a widget that is no longer on screen.
-			if !lay.IsOpen() {
-				return
-			}
-			status := "Undo complete."
-			if len(failed) > 0 {
-				status = "Undo finished with errors."
-			}
-			msg := fmt.Sprintf("%s\n\nOK: %d\nFailed: %d", status, okCount, len(failed))
-			for _, f := range failed {
-				msg += "\n  - " + f
-			}
+	cur := op
+	c.runner().Start(&ops.PairMove{
+		Name: "Undo", Title: "undo " + op.desc, DoneLabel: "OK",
+		Pairs: op.items, Mover: op.mdl,
+		// The entry is consumed, except for what could not be put back (a
+		// failure, or a cancel before it got there): that stays on as the
+		// undo entry, so it is not stranded at the destination.
+		OnMoved: func(moved []ops.Transfer) {
+			rest := undoRemainder(cur, moved)
+			c.settleUndo(cur, rest)
 			if rest != nil {
-				msg += "\n\nAfter Done, u retries the rest."
+				cur = rest
 			}
-			msg += "\n\nPress Done to return."
-			progress.ClearButtons()
-			progress.AddButtons([]string{"Done"})
-			progress.SetText(tview.Escape(msg))
-			progress.SetDoneFunc(func(_ int, _ string) {
-				lay.Close()
-			})
-			c.view.App.SetFocus(progress)
-		})
-		c.updateList()
-	}()
+		},
+	})
 }
 
 // ShowSummaryModal opens graphical bucket/folder summary.
@@ -2896,7 +2514,7 @@ func buildSummary(objs []s3t.Object, prefix string) (total int64, cats []widgets
 		if strings.HasSuffix(key, "/") {
 			continue
 		}
-		sz := o.Size
+		sz := aws.ToInt64(o.Size)
 		if sz < 0 {
 			sz = 0
 		}
@@ -3019,7 +2637,7 @@ func (c *Controller) setInput() {
 			c.Stop()
 			return nil
 		}
-		return event
+		return term.TextKey(c.view.App.GetFocus(), event)
 	})
 	// Both panes get the same handlers; they act on the active pane through the
 	// c.view.* fields, and only the focused (active) pane receives events.
@@ -3123,6 +2741,8 @@ func (c *Controller) builtinActions() map[actionID]func() {
 		actActivityLog:    c.ShowActivityLog,
 		actBucketConfig:   c.BucketDashboard,
 		actAbortUploads:   c.AbortMultipartUploads,
+		actAccess:         c.ObjectAccess,
+		actLock:           c.ObjectLock,
 		actHotkeys:        c.ShowHotkeys,
 		actAbout:          c.ShowAbout,
 		actQuit:           c.Stop,
@@ -3378,6 +2998,11 @@ func (c *Controller) fillDetails(key string) {
 		if val.StorageClass != nil {
 			fmt.Fprintf(c.view.Details, "[green] Storage class: [white] %s\n", *val.StorageClass)
 		}
+		if val.Ot == model.File {
+			if s := c.accessLine(key, val); s != "" {
+				fmt.Fprintf(c.view.Details, "[green] Access (ACL): [white] %s\n", tview.Escape(s))
+			}
+		}
 	}
 }
 
@@ -3385,8 +3010,12 @@ func (c *Controller) fillDetails(key string) {
 // warnings are about: keys.json, commands.json, or both. It said "Keymap"
 // for a broken commands.json too, which sent the user to the wrong file.
 func startupWarningsTitle(warnings []string) string {
-	keys, cmds := false, false
+	keys, cmds, settings := false, false, false
 	for _, w := range warnings {
+		if strings.HasPrefix(w, "settings.json") {
+			settings = true
+			continue
+		}
 		if strings.HasPrefix(w, usercmd.FileName) || strings.Contains(w, string(filepath.Separator)+usercmd.FileName+":") {
 			cmds = true
 		} else {
@@ -3394,6 +3023,10 @@ func startupWarningsTitle(warnings []string) string {
 		}
 	}
 	switch {
+	case settings && (keys || cmds):
+		return "Configuration files"
+	case settings:
+		return "Settings (settings.json)"
 	case keys && cmds:
 		return "Keymap and commands"
 	case cmds:
@@ -3412,7 +3045,7 @@ func (c *Controller) Run() error {
 	// A keys.json the app could not honour is reported once here rather than
 	// leaving the user to guess why a rebinding did nothing.
 	for _, w := range c.keys.warnings {
-		c.logActivity("keymap: %s", w)
+		c.logActivity("configuration: %s", w)
 	}
 	// A missing/corrupt config no longer crashes startup; surface it as a
 	// modal over the (empty) profiles screen so the user can recover.
@@ -3582,7 +3215,7 @@ func (c *Controller) chooseDir(startPath string, onChosen func(dir string)) {
 		case tcell.KeyEsc:
 			lay.Close()
 			return nil
-		case tcell.KeyBackspace2:
+		case tcell.KeyBackspace:
 			renderList(filepath.Dir(currentPath))
 			return nil
 		}
@@ -3716,7 +3349,7 @@ func (c *Controller) ShowLocalFSModal(startPath string) {
 		case tcell.KeyEsc:
 			lay.Close()
 			return nil
-		case tcell.KeyBackspace2:
+		case tcell.KeyBackspace:
 			parent := filepath.Dir(currentPath)
 			renderList(parent)
 			return nil
@@ -3890,12 +3523,7 @@ func (c *Controller) ShowFileProperties(key string) {
 	bucketName := *bucket.Key
 	fullPath := *obj.FullPath
 
-	var url string
-	if strings.Contains(c.model.Cf.Url, "amazonaws.com") && c.model.Cf.Region != nil {
-		url = fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", bucketName, *c.model.Cf.Region, fullPath)
-	} else {
-		url = fmt.Sprintf("%s/%s/%s", c.model.Cf.Url, bucketName, fullPath)
-	}
+	url := c.plainURL(bucketName, fullPath)
 
 	// Size and ETag are optional on an S3-compatible listing, so neither is
 	// dereferenced blind.
@@ -3917,12 +3545,7 @@ func (c *Controller) ShowFileProperties(key string) {
 			lay.Close()
 			switch buttonLabel {
 			case "Copy Link":
-				if err := u.CopyToClipboard(url); err != nil {
-					// Show the link itself, so it can still be selected by hand.
-					c.error("Clipboard unavailable", fmt.Errorf("%v\n\n%s", err, url))
-					return
-				}
-				c.success("Link copied to clipboard")
+				c.copyText("Link", url)
 			case "Presign Link":
 				c.PresignLink(key)
 			}
@@ -4057,22 +3680,16 @@ type searchHit struct {
 	size   int64
 }
 
-// searchMatch reports whether a full object key matches query. The query is a
-// substring, a glob or an "re:" regex (see match.go); matching is against the
-// whole key, so a glob's "*" has to cross "/". Folder-marker keys (ending in
-// "/") never match; search targets real objects.
-func searchMatch(key, query string) bool {
-	return matchKey(mustMatcher(query), key)
-}
-
-// matchKey applies a pre-compiled matcher to a full object key, skipping
-// folder markers. Compiling once outside the loop matters: a recursive search
-// runs this over every key in the prefix.
-func matchKey(m matcher, key string) bool {
-	if key == "" || strings.HasSuffix(key, "/") {
+// matchKey applies a pre-compiled matcher to an object of a recursive listing.
+// The name pattern is tested against the whole key, so a glob's "*" has to
+// cross "/". Folder markers (keys ending in "/") never match; search targets
+// real objects. Compiling once outside the loop matters: a search runs this
+// over every key in the prefix.
+func matchKey(m matcher, o s3t.Object) bool {
+	if o.Key == nil || *o.Key == "" || strings.HasSuffix(*o.Key, "/") {
 		return false
 	}
-	return m.match(key)
+	return m.matchListed(o)
 }
 
 // computeHits filters a recursive object listing to those matching query,
@@ -4080,18 +3697,14 @@ func matchKey(m matcher, key string) bool {
 func computeHits(objs []s3t.Object, query string, max int) (hits []searchHit, truncated bool) {
 	m := mustMatcher(query)
 	for _, o := range objs {
-		if o.Key == nil {
-			continue
-		}
-		k := *o.Key
-		if !matchKey(m, k) {
+		if !matchKey(m, o) {
 			continue
 		}
 		if max > 0 && len(hits) >= max {
 			truncated = true
 			break
 		}
-		hits = append(hits, searchHit{key: k, size: o.Size})
+		hits = append(hits, searchHit{key: *o.Key, size: aws.ToInt64(o.Size)})
 	}
 	return hits, truncated
 }
@@ -4132,7 +3745,7 @@ func (c *Controller) RecursiveSearch() {
 		if q == "" {
 			return
 		}
-		// A regex that does not compile is reported here rather than silently
+		// A query that cannot be read is reported here rather than silently
 		// finding nothing: unlike the live filter, a search is a deliberate
 		// one-shot request and an empty result set would read as "no matches".
 		if _, err := newMatcher(q); err != nil {
@@ -4194,14 +3807,14 @@ func (c *Controller) runAllBucketsSearch(query string) {
 				scanned += len(page)
 				progress(scanned, len(hits))
 				for _, o := range page {
-					if o.Key == nil || !matchKey(m, *o.Key) {
+					if !matchKey(m, o) {
 						continue
 					}
 					if len(hits) >= searchMaxResults {
 						truncated = true
 						return false
 					}
-					hits = append(hits, searchHit{bucket: name, key: *o.Key, size: o.Size})
+					hits = append(hits, searchHit{bucket: name, key: *o.Key, size: aws.ToInt64(o.Size)})
 				}
 				return true
 			})
@@ -4238,14 +3851,14 @@ func (c *Controller) runRecursiveSearch(bucket *model.Object, prefix, query stri
 			scanned += len(page)
 			progress(scanned, len(hits))
 			for _, o := range page {
-				if o.Key == nil || !matchKey(m, *o.Key) {
+				if !matchKey(m, o) {
 					continue
 				}
 				if len(hits) >= searchMaxResults {
 					truncated = true
 					return false
 				}
-				hits = append(hits, searchHit{key: *o.Key, size: o.Size})
+				hits = append(hits, searchHit{key: *o.Key, size: aws.ToInt64(o.Size)})
 			}
 			return true
 		})
@@ -4666,6 +4279,9 @@ func (c *Controller) builtinPaletteActions() []paletteAction {
 		{"Metadata & tags", c.EditObjectMeta},
 		{"Storage class / Glacier restore", c.ChangeStorageClass},
 		{"Glacier restores (tracked)", c.ShowRestores},
+		{"Object access (ACL)", c.ObjectAccess},
+		{"Find public objects", c.FindPublicObjects},
+		{"Object Lock (retention, legal hold)", c.ObjectLock},
 		{"Presign link", func() { c.PresignLink(c.getSelectedObjectName()) }},
 		{"Presigned upload link (PUT)", c.PresignUpload},
 		{"Go to path / s3:// URI", c.GoTo},
@@ -4839,6 +4455,7 @@ func (c *Controller) presentMultipartUploads(bucket *model.Object, ups []model.M
 	// Captured on the UI goroutine: the client belongs to the pane this
 	// started in, and the work below may outlive a Tab to another profile.
 	cmdl := c.model
+	kept := cmdl.KeptUploads(bucket)
 	if len(ups) == 0 {
 		m := tview.NewModal().SetText("No incomplete multipart uploads.").AddButtons([]string{"OK"})
 		var emptyLay *shell.Layer
@@ -4912,7 +4529,11 @@ func (c *Controller) presentMultipartUploads(bucket *model.Object, ups []model.M
 			if up.Initiated != nil {
 				when = up.Initiated.Format("2006-01-02 15:04")
 			}
-			list.AddItem(up.Key, fmt.Sprintf("upload %s • %s", id, when), 0, nil)
+			what := fmt.Sprintf("upload %s • %s", id, when)
+			if k, ok := kept[up.UploadID]; ok {
+				what += fmt.Sprintf(" • [green]paused[-], resumes on uploading %s", tview.Escape(k.LocalPath))
+			}
+			list.AddItem(tview.Escape(up.Key), what, 0, nil)
 		}
 	}
 	refresh()

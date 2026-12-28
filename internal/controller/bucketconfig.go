@@ -151,7 +151,7 @@ func (c *Controller) loadBucketDashboard(bucket *model.Object, mdl *model.Model)
 		}
 		c.showTextOverlay(" Bucket config — "+tview.Escape(*bucket.Key)+" ",
 			bucketDashboardText(*bucket.Key, info),
-			"[gray]↑↓/PgUp/PgDn[white] scroll · [gray]t[white] edit tags · [gray]v[white] versioning on/off · [gray]r[white] reload · [gray]Esc/q[white] close",
+			"[gray]↑↓/PgUp/PgDn[white] scroll · [gray]t[white] edit tags · [gray]v[white] versioning on/off · [gray]e d[white] edit/delete lifecycle, CORS · [gray]r[white] reload · [gray]Esc/q[white] close",
 			func(ev *tcell.EventKey, lay *shell.Layer, _ *tview.TextView) bool {
 				if ev.Key() != tcell.KeyRune {
 					return false
@@ -163,6 +163,23 @@ func (c *Controller) loadBucketDashboard(bucket *model.Object, mdl *model.Model)
 					return true
 				case 't':
 					c.editBucketTags(bucket, mdl, info, lay)
+					return true
+				case 'e', 'd':
+					if c.readOnlyBlocked("change the bucket's rules") {
+						return true
+					}
+					reload := func() {
+						if lay.IsOpen() {
+							lay.Close()
+							c.loadBucketDashboard(bucket, mdl)
+						}
+					}
+					rules := rulesOf(mdl, bucket)
+					if ev.Rune() == 'e' {
+						c.chooseRules("Edit", rules, func(r bucketRules) { c.editRules(*bucket.Key, r, reload) })
+					} else {
+						c.chooseRules("Delete", rules, func(r bucketRules) { c.deleteRules(*bucket.Key, r, reload) })
+					}
 					return true
 				case 'v':
 					c.toggleVersioning(bucket, mdl, info, lay)

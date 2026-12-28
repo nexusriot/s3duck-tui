@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/nexusriot/s3duck-tui/internal/config"
@@ -64,6 +65,9 @@ func ParseConflictPolicy(s string) (ConflictPolicy, error) {
 // does not overlap itself.
 func (s Spec) Validate() error {
 	for _, p := range s.Exclude {
+		if c := match.FirstPredicate(p); c != "" {
+			return fmt.Errorf("exclude pattern %q: excludes match names only, not conditions such as %s (write re:%s to mean the text)", p, c, regexp.QuoteMeta(c))
+		}
 		if _, err := match.New(p); err != nil {
 			return fmt.Errorf("exclude pattern %q: %w", p, err)
 		}
