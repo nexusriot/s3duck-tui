@@ -98,7 +98,11 @@ func splitKeys(s string) []string {
 // bulkTargets resolves the selection to object keys: files as they are,
 // folders to every object under them (folder markers and the trash left
 // out), duplicates removed. Off the UI goroutine.
-func bulkTargets(ctx context.Context, mdl *model.Model, bucket *model.Object, objs []*model.Object, trash string) ([]string, error) {
+//
+// classes, when not nil, is given the storage class of each key a folder was
+// listed for. A marked file's row can be older than the last change to it, so
+// those are left out.
+func bulkTargets(ctx context.Context, mdl *model.Model, bucket *model.Object, objs []*model.Object, trash string, classes map[string]string) ([]string, error) {
 	seen := map[string]bool{}
 	var keys []string
 	add := func(k string) {
@@ -121,8 +125,12 @@ func bulkTargets(ctx context.Context, mdl *model.Model, bucket *model.Object, ob
 				return nil, fmt.Errorf("listing %s: %w", *o.FullPath, err)
 			}
 			for _, l := range listed {
-				if l.Key != nil {
-					add(*l.Key)
+				if l.Key == nil {
+					continue
+				}
+				add(*l.Key)
+				if classes != nil && l.StorageClass != "" {
+					classes[*l.Key] = string(l.StorageClass)
 				}
 			}
 		}
@@ -147,6 +155,12 @@ func (c *Controller) isBulk() bool {
 // resolveBulk expands the selection behind a cancellable wait and calls then
 // with the keys, on the UI goroutine.
 func (c *Controller) resolveBulk(what string, then func(bucket *model.Object, keys []string)) {
+	c.resolveBulkClasses(what, func(bucket *model.Object, keys []string, _ map[string]string) { then(bucket, keys) })
+}
+
+// resolveBulkClasses is resolveBulk that also passes on the storage classes
+// the listings reported (see bulkTargets).
+func (c *Controller) resolveBulkClasses(what string, then func(bucket *model.Object, keys []string, classes map[string]string)) {
 	bucket := c.pane().Bucket()
 	objs := c.purgeSelection()
 	mdl := c.model
@@ -154,7 +168,8 @@ func (c *Controller) resolveBulk(what string, then func(bucket *model.Object, ke
 	wait, _, ctx, cancel := c.cancellableWait(fmt.Sprintf("Resolving the selection for %s...", what))
 	go func() {
 		defer cancel()
-		keys, err := bulkTargets(ctx, mdl, bucket, objs, trash)
+		classes := map[string]string{}
+		keys, err := bulkTargets(ctx, mdl, bucket, objs, trash, classes)
 		c.shell.Do(wait.Close)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -166,13 +181,13 @@ func (c *Controller) resolveBulk(what string, then func(bucket *model.Object, ke
 			c.error(what, fmt.Errorf("the selection holds no objects"))
 			return
 		}
-		c.shell.Do(func() { then(bucket, keys) })
+		c.shell.Do(func() { then(bucket, keys, classes) })
 	}()
 }
 
 // bulkStorageClass is c over the marked set.
 func (c *Controller) bulkStorageClass() {
-	c.resolveBulk("Storage class", func(bucket *model.Object, keys []string) {
+	c.resolveBulkClasses("Storage class", func(bucket *model.Object, keys []string, classes map[string]string) {
 		mdl := c.model
 		profile := c.profileName()
 		var lay *shell.Layer
@@ -187,6 +202,9 @@ func (c *Controller) bulkStorageClass() {
 				Confirm: fmt.Sprintf("Set the storage class of %d object(s) to %s?\n\nEach is rewritten in place (a server-side copy). Archived objects must be restored first and will fail.", len(keys), class),
 				Keys:    keys,
 				Apply: func(ctx context.Context, key string) error {
+					if classes[key] == class {
+						return ops.ErrUnchanged // as just listed: no HEAD to hear it again
+					}
 					meta, err := mdl.HeadObject(ctx, bucket, key)
 					if err != nil {
 						return err
@@ -212,6 +230,9 @@ func (c *Controller) bulkStorageClass() {
 				Confirm: fmt.Sprintf("Request a %s restore for %d day(s) of the archived objects among %d?\n\nObjects that are not archived, or already being restored, are skipped. Each restore is tracked (leader r).", tier, days, len(keys)),
 				Keys:    keys,
 				Apply: func(ctx context.Context, key string) error {
+					if listed := classes[key]; listed != "" && !model.IsArchived(listed) {
+						return ops.ErrUnchanged
+					}
 					meta, err := mdl.HeadObject(ctx, bucket, key)
 					if err != nil {
 						return err

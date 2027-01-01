@@ -368,8 +368,8 @@ const remoteChecksumWorkers = 8
 
 // headChecksum is ObjectChecksum for bulk use: one HEAD (with ChecksumMode)
 // answers for single-part objects and for anything whose HEAD reports a
-// whole-object checksum; GetObjectAttributes is asked only when that leaves
-// nothing to compare.
+// checksum, composite ones included; GetObjectAttributes, which reports the
+// same one, is asked only when the HEAD had none and the ETag is no help.
 func (m *Model) headChecksum(ctx context.Context, bucket *Object, key string) (ChecksumInfo, error) {
 	h, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket:       aws.String(*bucket.Key),
@@ -392,7 +392,7 @@ func (m *Model) headChecksum(ctx context.Context, bucket *Object, key string) (C
 		ci.setComposite()
 	}
 	ci.ruleOutKMS(string(h.ServerSideEncryption))
-	if (ci.Algorithm != "" && !ci.Composite) || ci.SinglePartETag || ci.KMSETag {
+	if ci.Algorithm != "" || ci.SinglePartETag || ci.KMSETag {
 		return ci, nil
 	}
 	return m.ObjectChecksum(ctx, bucket, key)

@@ -26,7 +26,7 @@ var modelReaders = strings.Fields(`
 	PresignGetURL HeadObject ObjectTags ListVersionsUnder FindDeleted
 	ListRemoteEntries ListVersions DownloadVersion ObjectACL BucketExposure
 	PublicObjects BucketLockEnabled ObjectLock ObjectLocks BucketLifecycle
-	BucketCORS KeptUploads`)
+	BucketCORS KeptUploads RefreshBucketConfig`)
 
 // writers calls each method that changes something, on a model.
 func writers(m *Model, file string) map[string]func() error {

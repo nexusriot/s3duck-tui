@@ -219,7 +219,7 @@ func (c *Controller) FindPublicObjects() {
 	wait, _, ctx, cancel := c.cancellableWait("Listing " + where + " ...")
 	go func() {
 		defer cancel()
-		keys, err := bulkTargets(ctx, mdl, bucket, []*model.Object{folder}, "")
+		keys, err := bulkTargets(ctx, mdl, bucket, []*model.Object{folder}, "", nil)
 		c.shell.Do(wait.Close)
 		switch {
 		case ctx.Err() != nil:

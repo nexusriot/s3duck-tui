@@ -343,17 +343,20 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 		}
 	}
 	var f failures
-	for _, p := range emptyDirs {
+	if err := r.each(ctx, len(emptyDirs), func(i int) {
+		p := emptyDirs[i]
 		rel, _ := filepath.Rel(local, p)
 		key := prefix + filepath.ToSlash(rel) + "/"
 		if taken[key] {
-			continue
+			return
 		}
 		if err := r.mdl.CreateFolder(&key, bucket); err != nil {
 			f.add(r, p, err)
-			continue
+			return
 		}
 		r.note("folder: %s", cli.FormatS3URI(*bucket.Key, key))
+	}); err != nil {
+		return err
 	}
 	if err := r.each(ctx, len(files), func(i int) {
 		p := files[i]

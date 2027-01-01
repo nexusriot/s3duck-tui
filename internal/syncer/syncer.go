@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -301,6 +303,16 @@ func (s Spec) DstLabel() string {
 	return RemoteLabel(s.DstBucket, s.DstPrefix)
 }
 
+// dstModel is the client the destination is read through: its own when it has
+// one (a pane comparison across profiles reads each side from its own
+// account), else mdl.
+func (s Spec) dstModel(mdl *model.Model) *model.Model {
+	if s.DstModel != nil {
+		return s.DstModel
+	}
+	return mdl
+}
+
 // DirectionLabels are the dropdown options, ordered to match the
 // Direction constants so the selected index IS the direction.
 func DirectionLabels() []string {
@@ -342,16 +354,19 @@ func Collect(ctx context.Context, mdl *model.Model, spec Spec) (src, dst []model
 		}
 		dst, err = local()
 	default: // Remote
-		if src, err = mdl.ListRemoteEntries(ctx, spec.SrcPrefix, spec.SrcBucket); err != nil {
-			return nil, nil, err
+		// The two listings are independent, so neither waits for the other.
+		var srcErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			src, srcErr = mdl.ListRemoteEntries(ctx, spec.SrcPrefix, spec.SrcBucket)
+		}()
+		dst, err = spec.dstModel(mdl).ListRemoteEntries(ctx, spec.DstPrefix, spec.DstBucket)
+		wg.Wait()
+		if srcErr != nil {
+			err = srcErr
 		}
-		// The destination through its own client when it has one: a pane
-		// comparison across profiles reads each side from its own account.
-		dstM := mdl
-		if spec.DstModel != nil {
-			dstM = spec.DstModel
-		}
-		dst, err = dstM.ListRemoteEntries(ctx, spec.DstPrefix, spec.DstBucket)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -535,66 +550,47 @@ func CommonRels(src, dst []model.SyncEntry) []string {
 	return out
 }
 
-// fillSums resolves content checksums for the paths present on both sides and
-// writes them into the entry slices in place.
+// fillSums finds out, for the paths present on both sides with one size,
+// whether the contents are the same, and writes comparable sums into the entry
+// slices in place.
 //
-// Remote sums come from the object's stored checksum (or its ETag when the
-// object is single-part); local ones are computed with whatever algorithm the
-// remote side reported, because two sums are only comparable when the
-// algorithms match. Anything that cannot be resolved is simply left empty and
-// falls back to the size+mtime rule for that one path.
+// The listing already carried every object's ETag, and for an object uploaded
+// in one piece that is the MD5 of its content. Where it settles the question —
+// the two sides have the same one, or the local file hashes to it — nothing
+// more is asked, which for a tree that is mostly in sync is nearly all of it.
+// An ETag that differs proves nothing (encryption and part sizes change it
+// too), so only those paths cost a HEAD each: see headSums.
 func fillSums(ctx context.Context, mdl *model.Model, spec Spec, src, dst []model.SyncEntry) {
 	rels := CommonRels(src, dst)
 	if len(rels) == 0 {
 		return
 	}
-
-	remote := func(bucket *model.Object, prefix string) map[string]string {
-		keys := make([]string, 0, len(rels))
-		for _, rel := range rels {
-			keys = append(keys, prefix+rel)
+	srcSums, dstSums := map[string]string{}, map[string]string{}
+	md5s := map[string]string{}
+	var open []string
+	switch spec.Dir {
+	case Upload, Both, Download:
+		remote := dst
+		if spec.Dir == Download {
+			remote = src
 		}
-		sums, _ := mdl.RemoteChecksums(ctx, bucket, keys)
-		out := make(map[string]string, len(sums))
-		for _, rel := range rels {
-			if v, ok := sums[prefix+rel]; ok {
-				out[rel] = v
-			}
+		open = matchLocalETags(ctx, spec.LocalDir, rels, EntryMap(remote), srcSums, md5s)
+		for rel, v := range srcSums {
+			dstSums[rel] = v
 		}
-		return out
-	}
-
-	localFor := func(want map[string]string) map[string]string {
-		out := make(map[string]string, len(want))
+	default: // Remote
+		srcE, dstE := EntryMap(src), EntryMap(dst)
 		for _, rel := range rels {
-			algo, _ := model.SumAlgo(want[rel])
-			if algo == "" {
-				continue // nothing comparable on the other side
-			}
-			if ctx.Err() != nil {
-				return out
-			}
-			path := filepath.Join(spec.LocalDir, filepath.FromSlash(rel))
-			v, err := model.LocalChecksum(path, algo)
-			if err != nil {
+			tag := srcE[rel].ETag
+			if contentETag(tag) && tag == dstE[rel].ETag {
+				srcSums[rel], dstSums[rel] = "ETAG:"+tag, "ETAG:"+tag
 				continue
 			}
-			out[rel] = algo + ":" + v
+			open = append(open, rel)
 		}
-		return out
 	}
-
-	var srcSums, dstSums map[string]string
-	switch spec.Dir {
-	case Upload, Both:
-		dstSums = remote(spec.DstBucket, spec.DstPrefix)
-		srcSums = localFor(dstSums)
-	case Download:
-		srcSums = remote(spec.SrcBucket, spec.SrcPrefix)
-		dstSums = localFor(srcSums)
-	default: // Remote
-		srcSums = remote(spec.SrcBucket, spec.SrcPrefix)
-		dstSums = remote(spec.DstBucket, spec.DstPrefix)
+	if len(open) > 0 && ctx.Err() == nil {
+		headSums(ctx, mdl, spec, open, md5s, srcSums, dstSums)
 	}
 
 	for i := range src {
@@ -606,6 +602,100 @@ func fillSums(ctx context.Context, mdl *model.Model, spec Spec, src, dst []model
 		if v, ok := dstSums[dst[i].Rel]; ok {
 			dst[i].Sum = v
 		}
+	}
+}
+
+// contentETagRe is the shape of an ETag made from the content: an MD5, or the
+// MD5 of the parts' MD5s and their count. Some S3 look-alikes make theirs from
+// the time and the size, which two different objects can share.
+var contentETagRe = regexp.MustCompile(`^[0-9a-f]{32}(-[0-9]+)?$`)
+
+func contentETag(tag string) bool { return contentETagRe.MatchString(tag) }
+
+// etagMisses is how many files in a row may fail to match, with none that did,
+// before matchLocalETags stops reading files for it: under SSE-KMS no ETag is
+// an MD5, and every file would be read here only to be read again.
+const etagMisses = 16
+
+// matchLocalETags hashes the local files whose remote ETag can be an MD5. The
+// ones that match get their sum; the rest are returned. Every MD5 computed is
+// left in md5s, so that headSums need not read the file again for it.
+func matchLocalETags(ctx context.Context, dir string, rels []string, remote map[string]model.SyncEntry, sums, md5s map[string]string) (open []string) {
+	misses := 0
+	for _, rel := range rels {
+		tag := remote[rel].ETag
+		if !contentETag(tag) || strings.Contains(tag, "-") || (len(sums) == 0 && misses >= etagMisses) || ctx.Err() != nil {
+			open = append(open, rel)
+			continue
+		}
+		v, err := model.LocalChecksum(filepath.Join(dir, filepath.FromSlash(rel)), "MD5")
+		if err != nil {
+			open = append(open, rel)
+			continue
+		}
+		md5s[rel] = v
+		if v != tag {
+			misses++
+			open = append(open, rel)
+			continue
+		}
+		sums[rel] = "MD5:" + v
+	}
+	return open
+}
+
+// headSums resolves the checksums the listings could not.
+//
+// Remote sums come from the object's stored checksum (or its ETag when the
+// object is single-part); local ones are computed with whatever algorithm the
+// remote side reported, because two sums are only comparable when the
+// algorithms match. Anything that cannot be resolved is simply left out and
+// falls back to the size+mtime rule for that one path.
+func headSums(ctx context.Context, mdl *model.Model, spec Spec, rels []string, md5s, srcSums, dstSums map[string]string) {
+	remote := func(m *model.Model, bucket *model.Object, prefix string, out map[string]string) {
+		keys := make([]string, 0, len(rels))
+		for _, rel := range rels {
+			keys = append(keys, prefix+rel)
+		}
+		sums, _ := m.RemoteChecksums(ctx, bucket, keys)
+		for _, rel := range rels {
+			if v, ok := sums[prefix+rel]; ok {
+				out[rel] = v
+			}
+		}
+	}
+
+	localFor := func(want, out map[string]string) {
+		for _, rel := range rels {
+			algo, _ := model.SumAlgo(want[rel])
+			if algo == "" {
+				continue // nothing comparable on the other side
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if v, ok := md5s[rel]; ok && algo == "MD5" {
+				out[rel] = "MD5:" + v
+				continue
+			}
+			v, err := model.LocalChecksum(filepath.Join(spec.LocalDir, filepath.FromSlash(rel)), algo)
+			if err != nil {
+				continue
+			}
+			out[rel] = algo + ":" + v
+		}
+	}
+
+	switch spec.Dir {
+	case Upload, Both:
+		remote(mdl, spec.DstBucket, spec.DstPrefix, dstSums)
+		localFor(dstSums, srcSums)
+	case Download:
+		remote(mdl, spec.SrcBucket, spec.SrcPrefix, srcSums)
+		localFor(srcSums, dstSums)
+	default: // Remote
+		remote(mdl, spec.SrcBucket, spec.SrcPrefix, srcSums)
+		remote(spec.dstModel(mdl), spec.DstBucket, spec.DstPrefix, dstSums)
 	}
 }
 

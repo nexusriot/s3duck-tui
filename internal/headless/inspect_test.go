@@ -164,6 +164,9 @@ func TestMv(t *testing.T) {
 	if res := run(t, "mv", "-c", conf, "s3://data/a.txt", "s3://other/"); res.code != 0 {
 		t.Fatalf("mv: %+v", res)
 	}
+	if h := f.count("HEAD"); h != 1 {
+		t.Errorf("moving one object took %d HEADs, want 1", h)
+	}
 	if v, ok := f.get("other", "a.txt"); !ok || v != "A" {
 		t.Error("object not at destination")
 	}

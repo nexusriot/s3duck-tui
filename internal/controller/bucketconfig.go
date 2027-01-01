@@ -135,13 +135,32 @@ func (c *Controller) BucketDashboard() {
 	c.loadBucketDashboard(c.pane().Bucket(), c.model)
 }
 
-// loadBucketDashboard reads the configuration behind a cancellable wait and
-// opens the overlay.
+// loadBucketDashboard reads the whole configuration and opens the overlay.
 func (c *Controller) loadBucketDashboard(bucket *model.Object, mdl *model.Model) {
+	c.openBucketDashboard(bucket, mdl, mdl.BucketConfig)
+}
+
+// reloadBucketDashboard reopens the dashboard after an edit to one section:
+// that one is read again, the others are shown as they were. Only if it is
+// still up: one the user closed while the call ran must not come back unasked.
+// UI goroutine.
+func (c *Controller) reloadBucketDashboard(bucket *model.Object, mdl *model.Model, info model.BucketConfigInfo, edited model.ConfigSection, dash *shell.Layer) {
+	if !dash.IsOpen() {
+		return
+	}
+	dash.Close()
+	c.openBucketDashboard(bucket, mdl, func(ctx context.Context, b *model.Object) (model.BucketConfigInfo, error) {
+		return mdl.RefreshBucketConfig(ctx, b, info, edited)
+	})
+}
+
+// openBucketDashboard runs read behind a cancellable wait and opens the
+// overlay on what it found.
+func (c *Controller) openBucketDashboard(bucket *model.Object, mdl *model.Model, read func(context.Context, *model.Object) (model.BucketConfigInfo, error)) {
 	wait, _, ctx, cancel := c.cancellableWait(fmt.Sprintf("Reading the configuration of %s ...", *bucket.Key))
 	go func() {
 		defer cancel()
-		info, err := mdl.BucketConfig(ctx, bucket)
+		info, err := read(ctx, bucket)
 		c.shell.Do(wait.Close)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -168,17 +187,14 @@ func (c *Controller) loadBucketDashboard(bucket *model.Object, mdl *model.Model)
 					if c.readOnlyBlocked("change the bucket's rules") {
 						return true
 					}
-					reload := func() {
-						if lay.IsOpen() {
-							lay.Close()
-							c.loadBucketDashboard(bucket, mdl)
-						}
+					reload := func(r bucketRules) func() {
+						return func() { c.reloadBucketDashboard(bucket, mdl, info, r.section, lay) }
 					}
 					rules := rulesOf(mdl, bucket)
 					if ev.Rune() == 'e' {
-						c.chooseRules("Edit", rules, func(r bucketRules) { c.editRules(*bucket.Key, r, reload) })
+						c.chooseRules("Edit", rules, func(r bucketRules) { c.editRules(*bucket.Key, r, reload(r)) })
 					} else {
-						c.chooseRules("Delete", rules, func(r bucketRules) { c.deleteRules(*bucket.Key, r, reload) })
+						c.chooseRules("Delete", rules, func(r bucketRules) { c.deleteRules(*bucket.Key, r, reload(r)) })
 					}
 					return true
 				case 'v':
@@ -237,14 +253,7 @@ func (c *Controller) editBucketTags(bucket *model.Object, mdl *model.Model, info
 				return
 			}
 			c.logActivity("Bucket tags: %s now has %d tag(s)", *bucket.Key, len(tags))
-			c.shell.Do(func() {
-				// Refreshed only if it is still up: one the user closed
-				// while the call ran must not come back unasked.
-				if dash.IsOpen() {
-					dash.Close()
-					c.loadBucketDashboard(bucket, mdl)
-				}
-			})
+			c.shell.Do(func() { c.reloadBucketDashboard(bucket, mdl, info, model.SectionTags, dash) })
 		}()
 	})
 	form.AddButton("Cancel", func() { lay.Close() })
@@ -301,14 +310,7 @@ func (c *Controller) toggleVersioning(bucket *model.Object, mdl *model.Model, in
 				state = "enabled"
 			}
 			c.logActivity("Bucket versioning: %s %s", *bucket.Key, state)
-			c.shell.Do(func() {
-				// Refreshed only if it is still up: one the user closed
-				// while the call ran must not come back unasked.
-				if dash.IsOpen() {
-					dash.Close()
-					c.loadBucketDashboard(bucket, mdl)
-				}
-			})
+			c.shell.Do(func() { c.reloadBucketDashboard(bucket, mdl, info, model.SectionVersioning, dash) })
 		}()
 	})
 }

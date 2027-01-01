@@ -613,7 +613,7 @@ func (m *Model) HasPrefix(ctx context.Context, bucket *Object, prefix string) (b
 	if err != nil {
 		return false, err
 	}
-	return len(out.Contents) > 0 || len(out.CommonPrefixes) > 0, nil
+	return aws.ToInt32(out.KeyCount) > 0 || len(out.Contents) > 0 || len(out.CommonPrefixes) > 0, nil
 }
 
 // Delete removes a single key, or every object under a folder prefix. A
@@ -1476,6 +1476,24 @@ func (m *Model) CopyObjectSized(ctx context.Context, srcBucket, dstBucket *Objec
 	})
 }
 
+// copyFile makes the copy a FileMove asks for.
+func (m *Model) copyFile(ctx context.Context, srcBucket, dstBucket *Object, f FileMove) error {
+	if f.Head == nil {
+		return m.CopyObjectSized(ctx, srcBucket, dstBucket, f.Src, f.Dst, f.Size)
+	}
+	if *srcBucket.Key == *dstBucket.Key && f.Src == f.Dst {
+		return fmt.Errorf("source and destination are the same")
+	}
+	return m.runCopy(ctx, copySpec{
+		srcBucket: *srcBucket.Key,
+		srcKey:    f.Src,
+		dstBucket: *dstBucket.Key,
+		dstKey:    f.Dst,
+		srcSize:   SizeUnknown,
+		srcHead:   f.Head,
+	})
+}
+
 // CopyKeys copies srcKey (in srcBucket) to dstKey (in dstBucket). When isFolder
 // is true it recursively copies every object under srcKey/ into dstKey/. Returns
 // the number of objects copied.
@@ -1684,6 +1702,10 @@ func (m *Model) moveKeys(
 type FileMove struct {
 	Src, Dst string
 	Size     int64
+	// Head, when set, is a HEAD of the source the caller has just made. It
+	// stands in for Size and for the HEAD the copy would otherwise make (see
+	// copySpec.srcHead).
+	Head *ObjectMeta
 }
 
 // MoveFilesEach moves single objects inside one bucket; see TransferFiles.
@@ -1740,7 +1762,7 @@ func (m *Model) TransferFiles(ctx context.Context, srcBucket, dstBucket *Object,
 		go func(f FileMove) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			err := m.CopyObjectSized(ctx, srcBucket, dstBucket, f.Src, f.Dst, f.Size)
+			err := m.copyFile(ctx, srcBucket, dstBucket, f)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {

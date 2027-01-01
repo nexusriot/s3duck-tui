@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/nexusriot/s3duck-tui/internal/model"
 )
@@ -24,15 +25,16 @@ type CrossItem struct {
 type CrossStore interface {
 	// CopyAcross streams one object from the source to the destination.
 	CopyAcross(ctx context.Context, srcKey, dstKey string, progress func(written, total int64)) error
-	// RemoveSource deletes one copied object from the source.
-	RemoveSource(ctx context.Context, key string) error
+	// RemoveSources deletes copied objects from the source, and returns an
+	// error for each key that is still there.
+	RemoveSources(ctx context.Context, keys []string) map[string]error
 	// RemoveMarkers deletes the source's folder markers.
 	RemoveMarkers(ctx context.Context, keys []string) error
 }
 
 // CrossCopy copies — or, with Move set, moves — objects to another profile. A
-// move deletes each source object only once its copy has landed, that one key
-// and nothing else.
+// move deletes a source object only once its copy has landed, those keys and
+// nothing else, many to a request (see sourceRemover).
 type CrossCopy struct {
 	Move  bool
 	Title string
@@ -115,6 +117,34 @@ func (c *CrossCopy) copyAll(ctx context.Context, rep Reporter, led *ledger, fail
 		}
 		rep.Progress(p)
 	}
+	// drop settles moved objects whose sources have just been asked away. Not
+	// under mu: it waits for the server.
+	rm := &sourceRemover{}
+	drop := func(batch []int) {
+		if len(batch) == 0 {
+			return
+		}
+		keys := make([]string, len(batch))
+		for n, i := range batch {
+			keys[n] = c.Items[i].SrcKey
+		}
+		// Finished even if the cancel arrives here, or the objects would be
+		// left in both places.
+		errs := c.Store.RemoveSources(context.WithoutCancel(ctx), keys)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, i := range batch {
+			it := c.Items[i]
+			if err := errs[it.SrcKey]; err != nil {
+				settled -= it.Size
+				led.fail(it.SrcKey, fmt.Errorf("copied, but the source was not deleted: %w", err))
+				failedAt[i] = true
+				continue
+			}
+			led.ok(it.Size, false)
+		}
+		report()
+	}
 	next := make(chan int)
 	for range min(workers, len(c.Items)) {
 		wg.Add(1)
@@ -126,7 +156,7 @@ func (c *CrossCopy) copyAll(ctx context.Context, rep Reporter, led *ledger, fail
 				inFlight[i] = 0
 				report()
 				mu.Unlock()
-				err := c.one(ctx, it, func(written, _ int64) {
+				err := c.Store.CopyAcross(ctx, it.SrcKey, it.DstKey, func(written, _ int64) {
 					mu.Lock()
 					inFlight[i] = written
 					report()
@@ -135,10 +165,15 @@ func (c *CrossCopy) copyAll(ctx context.Context, rep Reporter, led *ledger, fail
 				mu.Lock()
 				delete(inFlight, i)
 				finished++
+				var batch []int
 				switch {
 				case err == nil:
 					settled += it.Size
-					led.ok(it.Size, false)
+					if c.Move {
+						batch = rm.landed(i, time.Now())
+					} else {
+						led.ok(it.Size, false)
+					}
 				case ctx.Err() != nil:
 					led.cancel()
 				default:
@@ -147,6 +182,7 @@ func (c *CrossCopy) copyAll(ctx context.Context, rep Reporter, led *ledger, fail
 				}
 				report()
 				mu.Unlock()
+				drop(batch)
 			}
 		}()
 	}
@@ -161,21 +197,37 @@ dispatch:
 	}
 	close(next)
 	wg.Wait()
+	drop(rm.pending) // a cancelled run's too: those are copied
 }
 
-func (c *CrossCopy) one(ctx context.Context, it CrossItem, progress func(written, total int64)) error {
-	if err := c.Store.CopyAcross(ctx, it.SrcKey, it.DstKey, progress); err != nil {
-		return err
+// A source is removed with the others that landed around the same time: one
+// request for up to sourceBatch keys instead of one each. sourceWait bounds how
+// long a copied object may still be in both places, which is what an app that is
+// killed leaves behind.
+const (
+	sourceBatch = 1000 // what DeleteObjects takes
+	sourceWait  = 5 * time.Second
+)
+
+// sourceRemover collects the items whose sources can go. Not safe for
+// concurrent use.
+type sourceRemover struct {
+	pending []int
+	since   time.Time // when the oldest of them landed
+}
+
+// landed adds an item and returns a batch when one is due.
+func (r *sourceRemover) landed(i int, now time.Time) []int {
+	if len(r.pending) == 0 {
+		r.since = now
 	}
-	if !c.Move {
+	r.pending = append(r.pending, i)
+	if len(r.pending) < sourceBatch && now.Sub(r.since) < sourceWait {
 		return nil
 	}
-	// The copy is on the other side; only now may the source go. Finished even
-	// if the cancel arrives here, or the object would be left in both places.
-	if err := c.Store.RemoveSource(context.WithoutCancel(ctx), it.SrcKey); err != nil {
-		return fmt.Errorf("copied, but the source was not deleted: %w", err)
-	}
-	return nil
+	batch := r.pending
+	r.pending = nil
+	return batch
 }
 
 // ModelCross is the CrossStore over two clients.
@@ -188,12 +240,12 @@ func (m ModelCross) CopyAcross(ctx context.Context, srcKey, dstKey string, progr
 	return model.CrossCopy(ctx, m.Src, m.SrcBucket, srcKey, m.Dst, m.DstBucket, dstKey, progress)
 }
 
-func (m ModelCross) RemoveSource(ctx context.Context, key string) error {
-	return m.Src.DeleteKey(ctx, key, m.SrcBucket)
+func (m ModelCross) RemoveSources(ctx context.Context, keys []string) map[string]error {
+	return m.Src.DeleteKeysEach(ctx, m.SrcBucket, keys)
 }
 
-// RemoveMarkers goes through DeleteKeys: DeleteKey refuses any key ending in
-// "/", the guard that keeps a sync delete from reaching a prefix.
+// RemoveMarkers goes through DeleteKeys: DeleteKeysEach refuses any key ending
+// in "/", the guard that keeps a sync delete from reaching a prefix.
 func (m ModelCross) RemoveMarkers(ctx context.Context, keys []string) error {
 	if len(keys) == 0 {
 		return nil

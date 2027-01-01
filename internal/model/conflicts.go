@@ -135,21 +135,9 @@ func (m *Model) Conflicts(ctx context.Context, bucket *Object, keys []string) ([
 // One MaxKeys=1 listing answers that per folder — enumerating the prefix in
 // full would be the same answer at arbitrary cost.
 func (m *Model) conflictingFolders(ctx context.Context, bucket *Object, folders []string) ([]string, error) {
-	var found []string
-	for _, prefix := range folders {
-		out, err := m.api(ctx, *bucket.Key).ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:  aws.String(*bucket.Key),
-			Prefix:  aws.String(prefix),
-			MaxKeys: aws.Int32(1),
-		})
-		if err != nil {
-			return nil, err
-		}
-		if aws.ToInt32(out.KeyCount) > 0 || len(out.Contents) > 0 {
-			found = append(found, prefix)
-		}
-	}
-	return found, nil
+	return probeKeys(ctx, folders, func(ctx context.Context, prefix string) (bool, error) {
+		return m.HasPrefix(ctx, bucket, prefix)
+	})
 }
 
 // conflictsByHead probes each key directly. Cheap and exact for a handful of
@@ -157,6 +145,21 @@ func (m *Model) conflictingFolders(ctx context.Context, bucket *Object, folders 
 // probes run concurrently because they are pure latency: the user is waiting
 // behind a modal for the answer.
 func (m *Model) conflictsByHead(ctx context.Context, bucket *Object, keys []string) ([]string, error) {
+	return probeKeys(ctx, keys, func(ctx context.Context, k string) (bool, error) {
+		_, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(*bucket.Key),
+			Key:    aws.String(k),
+		})
+		if isNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+}
+
+// probeKeys asks probe about every key, conflictHeadWorkers at a time, and
+// returns the ones it is true for, sorted. The first error ends it.
+func probeKeys(ctx context.Context, keys []string, probe func(ctx context.Context, key string) (bool, error)) ([]string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -175,15 +178,9 @@ func (m *Model) conflictsByHead(ctx context.Context, bucket *Object, keys []stri
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			_, err := m.api(ctx, *bucket.Key).HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(*bucket.Key),
-				Key:    aws.String(k),
-			})
-			switch {
-			case err == nil:
-				exists[i] = true
-			case isNotFound(err):
-			default:
+			ok, err := probe(ctx, k)
+			exists[i] = ok
+			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err

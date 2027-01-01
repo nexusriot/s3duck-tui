@@ -27,6 +27,8 @@ type bucketRules struct {
 	check  func(doc []byte) (effects []string, err error)
 	write  func(ctx context.Context, doc []byte) error
 	remove func(ctx context.Context) error
+	// section is where the dashboard shows them.
+	section model.ConfigSection
 	// lost is what deleting the rules means.
 	lost      string
 	templates []model.RuleTemplate
@@ -34,7 +36,8 @@ type bucketRules struct {
 
 func rulesOf(mdl *model.Model, bucket *model.Object) []bucketRules {
 	return []bucketRules{{
-		name: "Lifecycle",
+		name:    "Lifecycle",
+		section: model.SectionLifecycle,
 		read: func(ctx context.Context) ([]byte, error) {
 			l, err := mdl.BucketLifecycle(ctx, bucket)
 			if err != nil || l == nil {
@@ -57,7 +60,8 @@ func rulesOf(mdl *model.Model, bucket *model.Object) []bucketRules {
 		lost:      "Nothing expires, moves to another class or is cleaned up on a schedule any more.",
 		templates: model.LifecycleTemplates(),
 	}, {
-		name: "CORS",
+		name:    "CORS",
+		section: model.SectionCORS,
 		read: func(ctx context.Context) ([]byte, error) {
 			r, err := mdl.BucketCORS(ctx, bucket)
 			if err != nil || r == nil {

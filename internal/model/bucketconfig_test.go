@@ -231,3 +231,39 @@ func TestBucketConfigReusesTheCachedRegion(t *testing.T) {
 		}
 	})
 }
+
+// An edit to one section reads that one again, and keeps the rest.
+func TestRefreshBucketConfigReadsOnlyTheSection(t *testing.T) {
+	f := newFakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("tagging") {
+			_, _ = w.Write([]byte(`<Tagging><TagSet><Tag><Key>team</Key><Value>new</Value></Tag></TagSet></Tagging>`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	have := BucketConfigInfo{Region: "eu-west-1", TagSet: map[string]string{"team": "old"},
+		Versioning: ConfigItem{State: ConfigSet, Value: "Enabled"}}
+	info, err := fakeModel(t, f, false).RefreshBucketConfig(context.Background(), BucketObject("bkt"), have, SectionTags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.TagSet["team"] != "new" || info.Region != "eu-west-1" || info.Versioning.Value != "Enabled" {
+		t.Errorf("got %+v", info)
+	}
+	if n := len(f.requests()); n != 1 {
+		t.Errorf("%d requests, want 1", n)
+	}
+}
+
+// Tags that were deleted must not come back from the previous reading.
+func TestRefreshBucketConfigForgetsDeletedTags(t *testing.T) {
+	f := newFakeS3(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`<Error><Code>NoSuchTagSet</Code></Error>`))
+	})
+	have := BucketConfigInfo{TagSet: map[string]string{"team": "old"}}
+	info, err := fakeModel(t, f, false).RefreshBucketConfig(context.Background(), BucketObject("bkt"), have, SectionTags)
+	if err != nil || info.Tags.State != ConfigUnset || len(info.TagSet) != 0 {
+		t.Errorf("%+v, %v", info, err)
+	}
+}

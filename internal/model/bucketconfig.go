@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -126,11 +127,41 @@ func failed(err error, def string, unset ...string) ConfigItem {
 	return item
 }
 
+// ConfigSection names one part of the configuration, for RefreshBucketConfig.
+type ConfigSection int
+
+const (
+	SectionRegion ConfigSection = iota
+	SectionVersioning
+	SectionEncryption
+	SectionObjectLock
+	SectionPublicAccessBlock
+	SectionTags
+	SectionPolicy
+	SectionLifecycle
+	SectionCORS
+	SectionWebsite
+	SectionReplication
+	SectionNotifications
+	SectionLogging
+)
+
+// RefreshBucketConfig reads the named sections again and takes the rest from
+// have: after an edit one answer is stale, not all thirteen.
+func (m *Model) RefreshBucketConfig(ctx context.Context, bucket *Object, have BucketConfigInfo, sections ...ConfigSection) (BucketConfigInfo, error) {
+	return m.readBucketConfig(ctx, bucket, have, func(s ConfigSection) bool { return slices.Contains(sections, s) })
+}
+
 // BucketConfig reads every section of a bucket's configuration. The reads are
 // independent, so they run at once — a dozen sequential round trips would make
 // the dashboard take seconds to open. No section can fail the call: each one
 // records its own outcome, and the dashboard shows them all.
 func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigInfo, error) {
+	return m.readBucketConfig(ctx, bucket, BucketConfigInfo{Region: "us-east-1"}, func(ConfigSection) bool { return true })
+}
+
+// readBucketConfig fills in the wanted sections of info.
+func (m *Model) readBucketConfig(ctx context.Context, bucket *Object, info BucketConfigInfo, wanted func(ConfigSection) bool) (BucketConfigInfo, error) {
 	if bucket == nil || bucket.Key == nil {
 		return BucketConfigInfo{}, fmt.Errorf("bucket is nil")
 	}
@@ -138,11 +169,13 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		ctx = context.Background()
 	}
 	name := aws.String(*bucket.Key)
-	info := BucketConfigInfo{Region: "us-east-1"}
 	c := m.api(ctx, *bucket.Key)
 
 	var wg sync.WaitGroup
-	run := func(f func()) {
+	run := func(s ConfigSection, f func()) {
+		if !wanted(s) {
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -150,7 +183,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}()
 	}
 
-	run(func() {
+	run(SectionRegion, func() {
 		// Entering the bucket already resolved its region (RefreshClient
 		// caches it), so the dashboard — opened, reloaded after every edit
 		// and on r — asks the server only when nothing has.
@@ -163,7 +196,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 			m.rememberRegion(*bucket.Key, loc)
 		}
 	})
-	run(func() {
+	run(SectionVersioning, func() {
 		out, err := c.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: name})
 		if err != nil {
 			info.Versioning = failed(err, "off")
@@ -171,7 +204,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Versioning = summarizeVersioning(out)
 	})
-	run(func() {
+	run(SectionEncryption, func() {
 		out, err := c.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: name})
 		if err != nil {
 			info.Encryption = failed(err, "none", "ServerSideEncryptionConfigurationNotFoundError")
@@ -179,7 +212,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Encryption = summarizeEncryption(out.ServerSideEncryptionConfiguration)
 	})
-	run(func() {
+	run(SectionObjectLock, func() {
 		out, err := c.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: name})
 		if err != nil {
 			info.ObjectLock = failed(err, "off", "ObjectLockConfigurationNotFoundError")
@@ -187,7 +220,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.ObjectLock = summarizeObjectLock(out.ObjectLockConfiguration)
 	})
-	run(func() {
+	run(SectionPublicAccessBlock, func() {
 		out, err := c.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: name})
 		if err != nil {
 			info.PublicAccessBlock = failed(err, "none at bucket level", "NoSuchPublicAccessBlockConfiguration")
@@ -195,10 +228,10 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.PublicAccessBlock = summarizePublicAccessBlock(out.PublicAccessBlockConfiguration)
 	})
-	run(func() {
+	run(SectionTags, func() {
 		out, err := c.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: name})
 		if err != nil {
-			info.Tags = failed(err, "none", "NoSuchTagSet", "NoSuchTagSetError")
+			info.Tags, info.TagSet = failed(err, "none", "NoSuchTagSet", "NoSuchTagSetError"), nil
 			if info.Tags.State == ConfigUnset {
 				info.TagSet = map[string]string{}
 			}
@@ -210,7 +243,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Tags = summarizeTags(info.TagSet)
 	})
-	run(func() {
+	run(SectionPolicy, func() {
 		out, err := c.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: name})
 		if err != nil {
 			info.Policy = failed(err, "none", "NoSuchBucketPolicy")
@@ -218,7 +251,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Policy = summarizePolicy(aws.ToString(out.Policy))
 	})
-	run(func() {
+	run(SectionLifecycle, func() {
 		out, err := c.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: name})
 		if err != nil {
 			info.Lifecycle = failed(err, "none", "NoSuchLifecycleConfiguration")
@@ -226,7 +259,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Lifecycle = summarizeLifecycle(out.Rules)
 	})
-	run(func() {
+	run(SectionCORS, func() {
 		out, err := c.GetBucketCors(ctx, &s3.GetBucketCorsInput{Bucket: name})
 		if err != nil {
 			info.CORS = failed(err, "none", "NoSuchCORSConfiguration")
@@ -234,7 +267,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.CORS = summarizeCORS(out.CORSRules)
 	})
-	run(func() {
+	run(SectionWebsite, func() {
 		out, err := c.GetBucketWebsite(ctx, &s3.GetBucketWebsiteInput{Bucket: name})
 		if err != nil {
 			info.Website = failed(err, "off", "NoSuchWebsiteConfiguration")
@@ -242,7 +275,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Website = summarizeWebsite(out)
 	})
-	run(func() {
+	run(SectionReplication, func() {
 		out, err := c.GetBucketReplication(ctx, &s3.GetBucketReplicationInput{Bucket: name})
 		if err != nil {
 			info.Replication = failed(err, "none", "ReplicationConfigurationNotFoundError")
@@ -250,7 +283,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Replication = summarizeReplication(out.ReplicationConfiguration)
 	})
-	run(func() {
+	run(SectionNotifications, func() {
 		out, err := c.GetBucketNotificationConfiguration(ctx, &s3.GetBucketNotificationConfigurationInput{Bucket: name})
 		if err != nil {
 			info.Notifications = failed(err, "none")
@@ -258,7 +291,7 @@ func (m *Model) BucketConfig(ctx context.Context, bucket *Object) (BucketConfigI
 		}
 		info.Notifications = summarizeNotifications(out)
 	})
-	run(func() {
+	run(SectionLogging, func() {
 		out, err := c.GetBucketLogging(ctx, &s3.GetBucketLoggingInput{Bucket: name})
 		if err != nil {
 			info.Logging = failed(err, "off")

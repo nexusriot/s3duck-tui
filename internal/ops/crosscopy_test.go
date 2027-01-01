@@ -3,10 +3,12 @@ package ops
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // crossFake records what a cross-profile transfer did to either side.
@@ -15,6 +17,7 @@ type crossFake struct {
 	log     []string
 	failFor map[string]error
 	onCopy  func(ctx context.Context, key string) error
+	batches []int // keys per RemoveSources call
 }
 
 func (f *crossFake) add(s string) { f.mu.Lock(); f.log = append(f.log, s); f.mu.Unlock() }
@@ -32,9 +35,21 @@ func (f *crossFake) CopyAcross(ctx context.Context, src, dst string, progress fu
 	f.add("copy " + src + ">" + dst)
 	return nil
 }
-func (f *crossFake) RemoveSource(_ context.Context, key string) error {
-	f.add("rm " + key)
-	return f.failFor["rm:"+key]
+func (f *crossFake) RemoveSources(ctx context.Context, keys []string) map[string]error {
+	errs := map[string]error{}
+	if err := ctx.Err(); err != nil {
+		f.add("cancelled rm")
+	}
+	f.mu.Lock()
+	f.batches = append(f.batches, len(keys))
+	f.mu.Unlock()
+	for _, k := range keys {
+		f.add("rm " + k)
+		if err := f.failFor["rm:"+k]; err != nil {
+			errs[k] = err
+		}
+	}
+	return errs
 }
 func (f *crossFake) RemoveMarkers(_ context.Context, keys []string) error {
 	f.add("markers " + strings.Join(keys, ","))
@@ -97,5 +112,39 @@ func TestCrossCopyCancel(t *testing.T) {
 	c.Gate = blockingGate{}
 	if res := c.Run(ctx, &recorder{}); !res.Canceled || len(f.log) != 0 {
 		t.Errorf("%+v did: %s", res, f.sorted())
+	}
+}
+
+// The sources go many to a request, not one each.
+func TestCrossMoveBatchesTheDeletes(t *testing.T) {
+	var keys []string
+	for i := range sourceBatch + 200 {
+		keys = append(keys, fmt.Sprintf("k%04d", i))
+	}
+	f := &crossFake{}
+	c := &CrossCopy{Move: true, Workers: 8, Items: crossItems(keys...), Store: f}
+	res := c.Run(context.Background(), &recorder{})
+	if res.Done != len(keys) || res.Failed() != 0 || res.Bytes != int64(10*len(keys)) {
+		t.Fatalf("%+v", res)
+	}
+	total := 0
+	for _, n := range f.batches {
+		total += n
+	}
+	if total != len(keys) || len(f.batches) > 3 {
+		t.Errorf("%d keys deleted in batches of %v", total, f.batches)
+	}
+}
+
+func TestSourceRemoverDoesNotSitOnACopiedObject(t *testing.T) {
+	r, t0 := &sourceRemover{}, time.Now()
+	if b := r.landed(1, t0); b != nil {
+		t.Fatalf("due at once: %v", b)
+	}
+	if b := r.landed(2, t0.Add(sourceWait)); len(b) != 2 {
+		t.Errorf("after %s: %v", sourceWait, b)
+	}
+	if len(r.pending) != 0 {
+		t.Errorf("still pending: %v", r.pending)
 	}
 }

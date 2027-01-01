@@ -478,7 +478,8 @@ func (r *runner) mv(ctx context.Context) error {
 		if su.Key == "" || strings.HasSuffix(su.Key, "/") {
 			return usagef("%s is a folder (use -r)", su)
 		}
-		if _, err := r.mdl.HeadObject(ctx, srcB, su.Key); err != nil {
+		head, err := r.mdl.HeadObject(ctx, srcB, su.Key)
+		if err != nil {
 			if model.IsNotFound(err) {
 				return fmt.Errorf("%s: no such object", su)
 			}
@@ -502,7 +503,8 @@ func (r *runner) mv(ctx context.Context) error {
 				return nil
 			}
 		}
-		if _, err := r.mdl.MoveKeys(ctx, srcB, dstB, su.Key, dstKey, false, nil, nil); err != nil {
+		move := []model.FileMove{{Src: su.Key, Dst: dstKey, Head: &head}}
+		if err := r.mdl.TransferFiles(ctx, srcB, dstB, move, true, nil)[su.Key]; err != nil {
 			return fmt.Errorf("%s: %w", su, err)
 		}
 		r.note("move: %s → %s", su, dstURI)
