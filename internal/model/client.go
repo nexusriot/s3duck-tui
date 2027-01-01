@@ -189,8 +189,19 @@ func newTransport(cf Config) (*http.Transport, error) {
 		}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
+		// Go keeps two idle connections per host unless told otherwise. All
+		// requests of a profile go to one or two hosts and up to 16 objects
+		// move at once, so most workers found no connection to reuse and paid
+		// for a TCP and a TLS handshake before a request that is often
+		// smaller than either.
+		MaxIdleConnsPerHost: idleConnsPerHost,
+		IdleConnTimeout:     90 * time.Second,
 	}, nil
 }
+
+// idleConnsPerHost covers two jobs at the widest transfer_workers the form
+// takes, with some left for the browser's own requests.
+const idleConnsPerHost = 40
 
 // GetConfig resolves a profile's credentials, region and HTTP client. Where
 // S3 requests go is not in it: that is s3Options, set on the S3 client alone,

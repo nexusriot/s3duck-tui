@@ -233,3 +233,25 @@ func TestMatchLocalETagsGivesUp(t *testing.T) {
 		t.Errorf("%d open, %d hashed; want %d and %d", len(open), len(md5s), len(rels), etagMisses)
 	}
 }
+
+// A file uploaded in parts has no MD5 in the listing, but its ETag can be made
+// from the local copy: no request, and no upload because only the time differs.
+func TestChecksumSyncRecognisesAMultipartUpload(t *testing.T) {
+	const part = 5 << 20
+	body := strings.Repeat("0123456789abcdef", 6<<20/16)
+	a, b := md5.Sum([]byte(body[:part])), md5.Sum([]byte(body[part:]))
+	tag := md5Hex(string(a[:])+string(b[:])) + "-2"
+	f, m := newSumsS3(t, map[string]sumsObj{
+		"b/same.bin":    {body: body, etag: tag},
+		"b/changed.bin": {body: body, etag: tag},
+	})
+	dir := localTree(t, map[string]string{"same.bin": body, "changed.bin": "X" + body[1:]})
+	if got := planned(t, m, Spec{Dir: Upload, LocalDir: dir, DstBucket: model.BucketObject("b")}); !reflect.DeepEqual(got, []string{"update:changed.bin"}) {
+		t.Errorf("plan %v, want the changed file alone", got)
+	}
+	for _, h := range f.heads {
+		if strings.Contains(h, "same") {
+			t.Errorf("HEAD of %s, whose ETag matches", h)
+		}
+	}
+}

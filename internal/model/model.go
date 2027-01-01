@@ -943,19 +943,25 @@ func (m *Model) Upload(
 		}
 		targets = kept
 	}
-	return m.UploadTargets(ctx, bucket, targets, progressCb)
+	return m.UploadTargets(ctx, bucket, targets, 1, progressCb)
 }
 
 // UploadTargets sends exactly targets: no walk, no key derivation. A target
 // whose RemotePath ends in "/" is a folder marker for an empty directory and
 // is written as a zero-byte object.
 //
+// workers targets are sent at a time; 0 or less is one. The first failure
+// stops the rest, those under way included, and is what is returned. If that
+// left a large file half sent and resumable, the error says so
+// (ErrUploadKept).
+//
 // progressCb reports the bytes sent so far against the targets' total, and
-// how many targets have completed out of how many.
+// how many targets have completed out of how many. Calls never overlap.
 func (m *Model) UploadTargets(
 	ctx context.Context,
 	bucket *Object,
 	targets []UploadTarget,
+	workers int,
 	progressCb func(current, total int64, done, count int, local, remote string),
 ) error {
 	if bucket == nil || bucket.Key == nil {
@@ -966,33 +972,75 @@ func (m *Model) UploadTargets(
 		total += t.Size
 	}
 
-	var sent int64
-	for i, t := range targets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if strings.HasSuffix(t.RemotePath, "/") {
-			if err := m.putMarker(ctx, bucket, t.RemotePath); err != nil {
-				return fmt.Errorf("failed to create folder marker %s: %w", t.RemotePath, err)
-			}
-		} else {
-			var fileSent int64
-			err := m.UploadFile(ctx, t.LocalPath, t.RemotePath, bucket, func(written, _ int64) {
-				fileSent = written
-				if progressCb != nil {
-					progressCb(sent+written, total, i, len(targets), t.LocalPath, t.RemotePath)
-				}
-			})
-			if err != nil {
-				return err
-			}
-			sent += fileSent
-		}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	var (
+		mu       sync.Mutex
+		sent     int64 // by every target, finished or not
+		done     int
+		firstErr error
+		kept     bool
+		wg       sync.WaitGroup
+	)
+	report := func(t UploadTarget) { // under mu
 		if progressCb != nil {
-			progressCb(sent, total, i+1, len(targets), t.LocalPath, t.RemotePath)
+			progressCb(sent, total, done, len(targets), t.LocalPath, t.RemotePath)
 		}
 	}
-	return nil
+	one := func(t UploadTarget) {
+		var err error
+		if strings.HasSuffix(t.RemotePath, "/") {
+			if err = m.putMarker(runCtx, bucket, t.RemotePath); err != nil {
+				err = fmt.Errorf("failed to create folder marker %s: %w", t.RemotePath, err)
+			}
+		} else {
+			var mine int64
+			err = m.UploadFile(runCtx, t.LocalPath, t.RemotePath, bucket, func(written, _ int64) {
+				mu.Lock()
+				defer mu.Unlock()
+				sent += written - mine
+				mine = written
+				report(t)
+			})
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			kept = kept || errors.Is(err, ErrUploadKept)
+			if firstErr == nil {
+				firstErr = err
+				stop()
+			}
+			return
+		}
+		done++
+		report(t)
+	}
+
+	sem := make(chan struct{}, max(workers, 1))
+	for _, t := range targets {
+		sem <- struct{}{}
+		if runCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			one(t)
+		}()
+	}
+	wg.Wait()
+	if done == len(targets) {
+		return nil
+	}
+	if firstErr == nil {
+		return ctx.Err()
+	}
+	if kept && !errors.Is(firstErr, ErrUploadKept) {
+		return fmt.Errorf("%w; %w", firstErr, ErrUploadKept)
+	}
+	return firstErr
 }
 
 // putMarker writes the zero-byte object that represents an empty folder.

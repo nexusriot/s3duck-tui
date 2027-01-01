@@ -26,7 +26,7 @@ type Fetcher interface {
 }
 
 // Pusher uploads exactly the given targets — local path to remote key, already
-// resolved — and reports progress as it goes. It is model.Model.UploadTargets.
+// resolved — workers at a time, and reports progress as it goes. It is model.Model.UploadTargets.
 //
 // It deliberately takes no directory to walk: what the user confirmed is the
 // target list, so that is what is sent. A port that walked a root of its own
@@ -37,6 +37,7 @@ type Pusher interface {
 		ctx context.Context,
 		bucket *model.Object,
 		targets []model.UploadTarget,
+		workers int,
 		progress func(current, total int64, done, count int, local, remote string),
 	) error
 }

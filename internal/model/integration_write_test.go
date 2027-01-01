@@ -131,7 +131,7 @@ func TestIntegrationUploadTargetsSendsExactlyTheList(t *testing.T) {
 		{LocalPath: filepath.Join(dir, "a.txt"), RemotePath: "pre/a.txt", Size: 7},
 		{LocalPath: filepath.Join(dir, "empty"), RemotePath: "pre/empty/"},
 	}
-	if err := m.UploadTargets(ctx, bucket, targets, nil); err != nil {
+	if err := m.UploadTargets(ctx, bucket, targets, 4, nil); err != nil {
 		t.Fatalf("UploadTargets: %v", err)
 	}
 

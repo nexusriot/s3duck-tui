@@ -19,6 +19,7 @@ type memSource struct {
 	data  []byte
 	gen   int
 	reads int
+	stats int
 	// noSize leaves the size out of the replies.
 	noSize bool
 }
@@ -41,6 +42,7 @@ func (s *memSource) Range(_ context.Context, off, n int64, etag string) (model.O
 	return r, nil
 }
 func (s *memSource) Stat(context.Context) (string, int64, error) {
+	s.stats++
 	return s.etag(), int64(len(s.data)), nil
 }
 
@@ -242,5 +244,65 @@ func TestFollow(t *testing.T) {
 	src.put(big + big)
 	if u := poll(); !u.Restarted || len(u.Data) > restartBytes || !strings.HasPrefix(string(u.Data), "0123456789\n") {
 		t.Errorf("skip: %d bytes, restarted %v", len(u.Data), u.Restarted)
+	}
+}
+
+// Catching up with a version already asked about reads on without asking about
+// it again, and notices when it is replaced half way.
+func TestFollowAsksOnceForEachVersion(t *testing.T) {
+	src := &memSource{}
+	src.put("")
+	f := Follow(src, src.etag(), 0, nil)
+	src.put(strings.Repeat("x", 3*chunkBytes))
+	for n := 0; ; n++ {
+		u, err := f.Poll(ctx)
+		if err != nil || u.Restarted || n > 5 {
+			t.Fatalf("poll %d: %v, restarted %v", n, err, u.Restarted)
+		}
+		if !u.More {
+			break
+		}
+	}
+	if src.stats != 1 {
+		t.Errorf("asked for the version %d times, want once", src.stats)
+	}
+
+	src.put(strings.Repeat("x", 6*chunkBytes))
+	if u, err := f.Poll(ctx); err != nil || !u.More {
+		t.Fatalf("%v, more %v", err, u.More)
+	}
+	src.put("another")
+	if u, err := f.Poll(ctx); err != nil || u.Data != nil || u.More {
+		t.Errorf("replaced half way: %+v, %v", u, err)
+	}
+	if u, err := f.Poll(ctx); err != nil || !u.Restarted || string(u.Data) != "another" {
+		t.Errorf("the look after that: %+v, %v", u, err)
+	}
+}
+
+// What LineStart read is there to be shown, without reading it again.
+func TestBufferedIsWhatLineStartRead(t *testing.T) {
+	src := &memSource{}
+	src.put(strings.Repeat("0123456789\n", 60000)) // over two chunks
+	size := int64(len(src.data))
+	p := New(src, src.etag(), size)
+	from, err := p.LineStart(ctx, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := src.reads
+	var got []byte
+	for off := from; off < size; {
+		b := p.Buffered(off)
+		if b == nil {
+			t.Fatalf("nothing kept at %d", off)
+		}
+		got, off = append(got, b...), off+int64(len(b))
+	}
+	if !bytes.Equal(got, src.data[from:]) || src.reads != reads {
+		t.Errorf("%d bytes, %d more reads", len(got), src.reads-reads)
+	}
+	if p.Buffered(size) != nil || p.Buffered(0) != nil {
+		t.Error("bytes past the end, or never read")
 	}
 }

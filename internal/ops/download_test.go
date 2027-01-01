@@ -275,11 +275,11 @@ func TestDownloadCancelMidTransferDrains(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &fakeFetcher{
 		gate:    make(chan struct{}),
-		started: make(chan string, DownloadWorkers),
+		started: make(chan string, SmallWorkers),
 	}
 
 	var tg []model.DownloadTarget
-	for i := range DownloadWorkers * 10 {
+	for i := range SmallWorkers * 10 {
 		tg = append(tg, model.DownloadTarget{Key: fmt.Sprintf("k%02d", i), Size: 1})
 	}
 	d := newDownload(t, newMemFS(), f, tg)
@@ -289,7 +289,7 @@ func TestDownloadCancelMidTransferDrains(t *testing.T) {
 
 	// Every slot is now held by a parked fetch, so the dispatcher is blocked
 	// trying to take one for the next object.
-	for range DownloadWorkers {
+	for range SmallWorkers {
 		select {
 		case <-f.started:
 		case <-time.After(5 * time.Second):
@@ -310,10 +310,10 @@ func TestDownloadCancelMidTransferDrains(t *testing.T) {
 	if !res.Canceled {
 		t.Error("result should be marked cancelled")
 	}
-	if got := len(f.keys()); got != DownloadWorkers {
+	if got := len(f.keys()); got != SmallWorkers {
 		t.Errorf("transferred %d objects, want exactly the %d already in flight; "+
 			"a cancel must stop dispatch, and must not abandon what had started",
-			got, DownloadWorkers)
+			got, SmallWorkers)
 	}
 }
 
@@ -553,7 +553,7 @@ func TestDownloadCancelDuringVerifyIsNotAFailure(t *testing.T) {
 // cancelled, exactly Workers objects were in flight — both narrower and wider
 // than the default.
 func TestDownloadHonoursTheConfiguredWidth(t *testing.T) {
-	for _, width := range []int{2, DownloadWorkers + 2} {
+	for _, width := range []int{2, SmallWorkers + 2} {
 		ctx, cancel := context.WithCancel(context.Background())
 		f := &fakeFetcher{gate: make(chan struct{}), started: make(chan string, width)}
 		var tg []model.DownloadTarget

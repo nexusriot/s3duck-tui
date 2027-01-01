@@ -80,7 +80,7 @@ read-only flag, which refuses `cp` to S3 (local → S3 and S3 → S3), `mv`,
   destination once rather than asking about every key). A write under `-n` is
   also conditional on the server (`If-None-Match`) where the endpoint supports
   it, so an object that appears in between is kept. A recursive copy
-  moves `transfer_workers` objects at a time (default 4), keeps empty
+  moves `transfer_workers` objects at a time (default 4, or 8 for small ones), keeps empty
   directories as folder markers (and recreates them on the way back), and
   reports a failure and carries on; the exit status says it failed.
 - `rm` deletes one object, or with `-r` everything under a folder (one
@@ -256,9 +256,10 @@ not on it: they are recorded automatically.
   plain MD5 (single-part, not SSE-KMS). A multipart object's checksum-of-parts
   and an SSE-KMS object's ETag are reported as not verifiable rather than as a
   mismatch.
-- **`transfer_workers`** is how many objects one download or one sync moves
+- **`transfer_workers`** is how many objects one upload, download or sync moves
   at a time, from 1 to 16 on the form (a larger value written into
-  `config.json` by hand is not capped); omitted (or blank on the form) means 4. It widens
+  `config.json` by hand is not capped). Omitted (or blank on the form) it is 4,
+  or 8 when the objects average 1 MiB or less. It widens
   each job, not the queue — at most two jobs still move bytes at once — and
   `max_bytes_per_sec` still caps them all together. Past a dozen or so a single
   endpoint tends to answer with throttling rather than throughput.

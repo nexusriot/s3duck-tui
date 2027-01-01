@@ -554,8 +554,8 @@ func CommonRels(src, dst []model.SyncEntry) []string {
 // whether the contents are the same, and writes comparable sums into the entry
 // slices in place.
 //
-// The listing already carried every object's ETag, and for an object uploaded
-// in one piece that is the MD5 of its content. Where it settles the question —
+// The listing already carried every object's ETag, and that is the MD5 of its
+// content or, for one uploaded in parts, can be made from the content. Where it settles the question —
 // the two sides have the same one, or the local file hashes to it — nothing
 // more is asked, which for a tree that is mostly in sync is nearly all of it.
 // An ETag that differs proves nothing (encryption and part sizes change it
@@ -617,18 +617,31 @@ func contentETag(tag string) bool { return contentETagRe.MatchString(tag) }
 // an MD5, and every file would be read here only to be read again.
 const etagMisses = 16
 
-// matchLocalETags hashes the local files whose remote ETag can be an MD5. The
+// matchLocalETags hashes the local files whose remote ETag can be made from
+// their content. For a multipart one this is more than a saving: unless the
+// object also stores a whole-object checksum, nothing a request can return
+// says that the contents are the same. The
 // ones that match get their sum; the rest are returned. Every MD5 computed is
 // left in md5s, so that headSums need not read the file again for it.
 func matchLocalETags(ctx context.Context, dir string, rels []string, remote map[string]model.SyncEntry, sums, md5s map[string]string) (open []string) {
 	misses := 0
 	for _, rel := range rels {
 		tag := remote[rel].ETag
-		if !contentETag(tag) || strings.Contains(tag, "-") || (len(sums) == 0 && misses >= etagMisses) || ctx.Err() != nil {
+		if !contentETag(tag) || (len(sums) == 0 && misses >= etagMisses) || ctx.Err() != nil {
 			open = append(open, rel)
 			continue
 		}
-		v, err := model.LocalChecksum(filepath.Join(dir, filepath.FromSlash(rel)), "MD5")
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		if strings.Contains(tag, "-") {
+			if same, _ := model.MatchesMultipartETag(ctx, path, tag, remote[rel].Size); same {
+				sums[rel] = "ETAG:" + tag
+			} else {
+				misses++
+				open = append(open, rel)
+			}
+			continue
+		}
+		v, err := model.LocalChecksum(path, "MD5")
 		if err != nil {
 			open = append(open, rel)
 			continue

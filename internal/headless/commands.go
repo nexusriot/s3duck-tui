@@ -214,25 +214,20 @@ func (f *failures) add(r *runner, label string, err error) {
 	fmt.Fprintln(r.env.Stderr, line)
 }
 
-// workers is how many objects a recursive cp moves at once: the profile's
-// transfer_workers, else the TUI's download width. Objects are independent,
-// so a run of many small files is bound by round trips, not bandwidth.
-func (r *runner) workers() int {
-	w := r.prof.TransferWorkers
-	if w <= 0 {
-		w = ops.DownloadWorkers
+// workers is how many of n objects, bytes in total, a recursive cp moves at
+// once: the profile's transfer_workers, else what the TUI would use.
+func (r *runner) workers(n int, bytes int64) int {
+	if w := r.prof.TransferWorkers; w > 0 {
+		return min(w, 16)
 	}
-	if w > 16 {
-		w = 16
-	}
-	return w
+	return ops.TransferWidth(n, bytes)
 }
 
-// each runs fn(i) for i in [0, n) on r.workers() goroutines. It stops
-// handing out work once ctx is done and returns ctx's error then; fn reports
-// its own failures.
-func (r *runner) each(ctx context.Context, n int, fn func(i int)) error {
-	sem := make(chan struct{}, r.workers())
+// each runs fn(i) for i in [0, n) on workers goroutines. It stops handing out
+// work once ctx is done and returns ctx's error then; fn reports its own
+// failures.
+func (r *runner) each(ctx context.Context, n, workers int, fn func(i int)) error {
+	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		if ctx.Err() != nil {
@@ -309,6 +304,7 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 	}
 	prefix := asFolder(u.Key)
 	var files, emptyDirs []string
+	var bytes int64
 	err = filepath.WalkDir(local, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -326,6 +322,9 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 		switch {
 		case d.Type().IsRegular():
 			files = append(files, p)
+			if fi, err := d.Info(); err == nil {
+				bytes += fi.Size()
+			}
 		case d.Type()&fs.ModeSymlink != 0:
 			r.note("skip: %s (a symlink; not followed)", p)
 		case !d.IsDir():
@@ -343,7 +342,7 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 		}
 	}
 	var f failures
-	if err := r.each(ctx, len(emptyDirs), func(i int) {
+	if err := r.each(ctx, len(emptyDirs), r.workers(len(emptyDirs), 0), func(i int) {
 		p := emptyDirs[i]
 		rel, _ := filepath.Rel(local, p)
 		key := prefix + filepath.ToSlash(rel) + "/"
@@ -358,7 +357,7 @@ func (r *runner) upload(ctx context.Context, local string, u cli.S3URI) error {
 	}); err != nil {
 		return err
 	}
-	if err := r.each(ctx, len(files), func(i int) {
+	if err := r.each(ctx, len(files), r.workers(len(files), bytes), func(i int) {
 		p := files[i]
 		rel, _ := filepath.Rel(local, p)
 		key := prefix + filepath.ToSlash(rel)
@@ -482,6 +481,7 @@ func (r *runner) download(ctx context.Context, u cli.S3URI, local string) error 
 
 	prefix := asFolder(u.Key)
 	var keys, markers []string
+	var bytes int64
 	err := r.mdl.ListObjectsStream(ctx, prefix, bucket, func(page []s3t.Object, _ int) bool {
 		for _, o := range page {
 			switch k := aws(o.Key); {
@@ -490,6 +490,7 @@ func (r *runner) download(ctx context.Context, u cli.S3URI, local string) error 
 				markers = append(markers, k)
 			default:
 				keys = append(keys, k)
+				bytes += sizeOf(o)
 			}
 		}
 		return true
@@ -517,7 +518,7 @@ func (r *runner) download(ctx context.Context, u cli.S3URI, local string) error 
 			f.add(r, k, err)
 		}
 	}
-	if err := r.each(ctx, len(keys), func(i int) {
+	if err := r.each(ctx, len(keys), r.workers(len(keys), bytes), func(i int) {
 		k := keys[i]
 		rel, err := safeRel(strings.TrimPrefix(k, prefix))
 		if err != nil {
@@ -652,7 +653,8 @@ func (r *runner) copyRemote(ctx context.Context, su, du cli.S3URI) error {
 		}
 	}
 	var f failures
-	if err := r.each(ctx, len(items), func(i int) {
+	// The server moves the bytes of a copy, so their number does not count.
+	if err := r.each(ctx, len(items), r.workers(len(items), 0), func(i int) {
 		it := items[i]
 		if err := one(it.key, dstPrefix+strings.TrimPrefix(it.key, srcPrefix), it.size); err != nil && ctx.Err() == nil {
 			f.add(r, it.key, err)

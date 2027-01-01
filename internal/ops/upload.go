@@ -29,6 +29,8 @@ type Upload struct {
 	// Skip holds destination keys to leave alone, as decided by the overwrite
 	// scan. Files matching it are dropped before anything is sent.
 	Skip map[string]bool
+	// Workers is how many files are sent at once. 0 means TransferWidth.
+	Workers int
 
 	Pusher Pusher
 	Gate   Gate
@@ -61,8 +63,13 @@ func (u *Upload) Run(ctx context.Context, rep Reporter) Result {
 		bytes += f.Size
 	}
 
+	workers := u.Workers
+	if workers <= 0 {
+		workers = TransferWidth(len(files), bytes)
+	}
+
 	started := Reserve(ctx, u.Gate, rep, func() {
-		err := u.Pusher.UploadTargets(ctx, u.Bucket, files,
+		err := u.Pusher.UploadTargets(ctx, u.Bucket, files, workers,
 			func(sent, total int64, done, count int, local, _ string) {
 				if ctx.Err() != nil {
 					return

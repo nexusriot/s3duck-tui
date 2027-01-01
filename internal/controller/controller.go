@@ -3468,6 +3468,7 @@ func (c *Controller) runUpload(mdl *model.Model, localPath, dstPath string, dstB
 		Files:      files,
 		TotalBytes: totalSize,
 		Skip:       skip,
+		Workers:    c.transferWorkers(),
 		Pusher:     mdl,
 		Gate:       c.queue,
 	})

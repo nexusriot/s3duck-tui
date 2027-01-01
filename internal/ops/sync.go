@@ -6,22 +6,6 @@ import (
 	"sync"
 )
 
-// SyncWorkers is the ceiling on concurrent sync operations, matching the
-// download pool. Aggregate bandwidth is still capped by the model's limiter.
-const SyncWorkers = 4
-
-// SyncWorkerCount is the pool size for a plan of n operations — never more
-// workers than there is work, and always at least one.
-func SyncWorkerCount(n int) int {
-	if n < 1 {
-		return 1
-	}
-	if n < SyncWorkers {
-		return n
-	}
-	return SyncWorkers
-}
-
 // SyncUnit is one operation in a reviewed plan, reduced to what the runner
 // needs to know: what to call it, how big it is, and whether it removes
 // something. What it actually does is the caller's business — see Sync.Apply —
@@ -44,7 +28,7 @@ type Sync struct {
 	// TotalBytes is the plan's size, used for the gauge. Summed from Units
 	// when left at zero.
 	TotalBytes int64
-	// Workers overrides the pool size. 0 means SyncWorkerCount(len(Units)).
+	// Workers overrides the pool size. 0 means TransferWidth.
 	Workers int
 	// WritesRemote says the plan changes the bucket rather than only the local
 	// filesystem, which is what decides whether the browser needs re-listing.
@@ -192,7 +176,7 @@ func (s *Sync) runPhase(ctx context.Context, rep Reporter, led *ledger, tracker 
 	}
 	workers := s.Workers
 	if workers <= 0 {
-		workers = SyncWorkerCount(len(s.Units))
+		workers = TransferWidth(len(s.Units), s.Describe().TotalBytes)
 	}
 
 	sem := make(chan struct{}, workers)

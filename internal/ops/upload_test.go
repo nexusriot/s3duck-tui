@@ -13,6 +13,8 @@ type fakePusher struct {
 	err error
 	// seen records the targets the operation handed down; nil until called.
 	seen []model.UploadTarget
+	// workers is the width it was given.
+	workers int
 	// emit drives the progress callback, standing in for the model's walk.
 	emit []progressCall
 }
@@ -27,8 +29,10 @@ func (p *fakePusher) UploadTargets(
 	ctx context.Context,
 	_ *model.Object,
 	targets []model.UploadTarget,
+	workers int,
 	progress func(current, total int64, done, count int, local, remote string),
 ) error {
+	p.workers = workers
 	p.seen = append([]model.UploadTarget{}, targets...)
 	for _, c := range p.emit {
 		if ctx.Err() != nil {
@@ -183,5 +187,25 @@ func TestUploadCancelWhileQueuedBehindTheGate(t *testing.T) {
 	}
 	if p.seen != nil {
 		t.Error("the upload started without a transfer slot")
+	}
+}
+
+// The profile's width wins; without one it depends on how big the files are.
+func TestUploadWidth(t *testing.T) {
+	for _, tc := range []struct {
+		workers int
+		size    int64
+		want    int
+	}{{0, 10, SmallWorkers}, {0, 1 << 30, DownloadWorkers}, {3, 10, 3}} {
+		p := &fakePusher{}
+		u := newUpload(p)
+		u.Files, u.Workers = nil, tc.workers
+		for range 20 {
+			u.Files = append(u.Files, model.UploadTarget{RemotePath: "k", Size: tc.size})
+		}
+		u.Run(context.Background(), &recorder{})
+		if p.workers != tc.want {
+			t.Errorf("workers %d, files of %d: sent %d at a time, want %d", tc.workers, tc.size, p.workers, tc.want)
+		}
 	}
 }

@@ -323,12 +323,18 @@ func TestSyncProgressCountsInFlightBytes(t *testing.T) {
 	}
 }
 
-func TestSyncWorkerCount(t *testing.T) {
-	for _, tc := range []struct{ n, want int }{
-		{0, 1}, {1, 1}, {3, 3}, {4, SyncWorkers}, {500, SyncWorkers},
+func TestTransferWidth(t *testing.T) {
+	for _, tc := range []struct {
+		n     int
+		bytes int64
+		want  int
+	}{
+		{0, 0, 1}, {1, 1, 1}, {3, 3, 3}, {500, 500, SmallWorkers}, {500, 0, SmallWorkers},
+		{500, 500 * smallObject, SmallWorkers}, {500, 500*smallObject + 500, DownloadWorkers},
+		{3, 1 << 40, 3},
 	} {
-		if got := SyncWorkerCount(tc.n); got != tc.want {
-			t.Errorf("SyncWorkerCount(%d) = %d, want %d", tc.n, got, tc.want)
+		if got := TransferWidth(tc.n, tc.bytes); got != tc.want {
+			t.Errorf("TransferWidth(%d, %d) = %d, want %d", tc.n, tc.bytes, got, tc.want)
 		}
 	}
 }
@@ -341,7 +347,7 @@ func TestSyncParallelPhaseIsRaceFree(t *testing.T) {
 		units = append(units, write(string(rune('a'+i%26))+"-"+string(rune('0'+i/26)), 1))
 	}
 	s, h := newSync(units...)
-	s.Workers = SyncWorkers
+	s.Workers = SmallWorkers
 	h.bytes = true
 
 	res := s.Run(context.Background(), &recorder{})

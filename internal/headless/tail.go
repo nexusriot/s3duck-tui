@@ -1,6 +1,7 @@
 package headless
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -44,11 +45,12 @@ func (r *runner) tail(ctx context.Context, bucket *model.Object, u cli.S3URI) er
 	if err != nil {
 		return fmt.Errorf("%s: %w", u, err)
 	}
+	pg := pager.New(src, etag, size)
 	var from int64
 	if n := r.o.tail; n != nil {
 		if r.o.tailBytes {
 			from = max(0, size-*n)
-		} else if from, err = pager.New(src, etag, size).LineStart(ctx, int(min(*n, 1<<31-1))); err != nil {
+		} else if from, err = pg.LineStart(ctx, int(min(*n, 1<<31-1))); err != nil {
 			return fmt.Errorf("%s: %w", u, err)
 		}
 	}
@@ -57,18 +59,26 @@ func (r *runner) tail(ctx context.Context, bucket *model.Object, u cli.S3URI) er
 	const piece = 4 << 20
 	var last []byte
 	for off := from; off < size; {
-		got, err := src.Range(ctx, off, min(piece, size-off), etag)
-		if err != nil {
-			return fmt.Errorf("%s: %w", u, err)
+		// Looking for the first line has read the end already.
+		data := pg.Buffered(off)
+		if data == nil {
+			got, err := src.Range(ctx, off, min(piece, size-off), etag)
+			if err != nil {
+				return fmt.Errorf("%s: %w", u, err)
+			}
+			data = got.Data
 		}
-		if len(got.Data) == 0 {
+		if len(data) == 0 {
 			break
 		}
-		if _, err := r.env.Stdout.Write(got.Data); err != nil {
+		if _, err := r.env.Stdout.Write(data); err != nil {
 			return err
 		}
-		off += int64(len(got.Data))
-		last = got.Data
+		off += int64(len(data))
+		if len(data) < pager.OverlapBytes {
+			data = append(bytes.Clone(last), data...) // enough to recognise the object by
+		}
+		last = data
 	}
 	if !r.o.follow {
 		return nil

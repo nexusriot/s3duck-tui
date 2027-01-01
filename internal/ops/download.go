@@ -12,11 +12,28 @@ import (
 	"github.com/nexusriot/s3duck-tui/internal/model"
 )
 
-// DownloadWorkers is how many objects transfer at once inside one download.
-// Aggregate bandwidth is capped separately by the model's rate limiter, and the
-// number of concurrent downloads by the job queue's gate; this is the width of
-// a single one.
+// DownloadWorkers is how many objects transfer at once inside one job unless
+// the profile says otherwise. Aggregate bandwidth is still capped by the
+// model's limiter.
 const DownloadWorkers = 4
+
+// SmallWorkers is the width for objects of smallObject bytes or less on
+// average, and for copies the server makes by itself. Those wait for answers
+// rather than for bytes, so more of them at once cost the same requests and
+// take less time; it is the width folder copies and bulk changes use.
+const SmallWorkers = 8
+
+const smallObject = 1 << 20
+
+// TransferWidth is how many of n objects, bytes in total, to move at once when
+// the profile does not say: never more workers than work, and at least one.
+func TransferWidth(n int, bytes int64) int {
+	w := DownloadWorkers
+	if n > 0 && bytes/int64(n) <= smallObject {
+		w = SmallWorkers
+	}
+	return max(1, min(n, w))
+}
 
 // Download fetches a resolved set of objects into a local directory.
 //
@@ -45,7 +62,7 @@ type Download struct {
 	// as a failure: a silently corrupt file is the worst of the three outcomes.
 	Verify bool
 
-	// Workers is how many objects transfer at once. 0 means DownloadWorkers.
+	// Workers is how many objects transfer at once. 0 means TransferWidth.
 	Workers int
 
 	Fetcher Fetcher
@@ -177,15 +194,16 @@ func (d *Download) plan(ctx context.Context, rep Reporter, led *ledger) ([]resol
 	return todo, true
 }
 
-// workers is the pool width in force: the configured one, else the default.
-func (d *Download) workers() int {
+// workers is the pool width in force for n objects of bytes in total: the
+// configured one, else the default.
+func (d *Download) workers(n int, bytes int64) int {
 	if d.Workers > 0 {
 		return d.Workers
 	}
-	return DownloadWorkers
+	return TransferWidth(n, bytes)
 }
 
-// transfer is phase 2: move the bytes, d.workers() at a time.
+// transfer is phase 2: move the bytes, d.workers at a time.
 func (d *Download) transfer(ctx context.Context, rep Reporter, led *ledger, todo []resolved, totalBytes int64) {
 	// live tracks the bytes moved so far by transfers that have not finished,
 	// keyed by object, so the gauge stays honest while several run at once.
@@ -213,7 +231,7 @@ func (d *Download) transfer(ctx context.Context, rep Reporter, led *ledger, todo
 		rep.Progress(p)
 	}
 
-	sem := make(chan struct{}, d.workers())
+	sem := make(chan struct{}, d.workers(len(todo), totalBytes))
 	var wg sync.WaitGroup
 
 	for _, r := range todo {

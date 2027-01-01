@@ -43,7 +43,7 @@ type CrossCopy struct {
 	// when everything else made it.
 	Markers []string
 	Store   CrossStore
-	// Workers is how many objects are copied at once; 0 is DownloadWorkers.
+	// Workers is how many objects are copied at once; 0 is TransferWidth.
 	Workers int
 	Gate    Gate
 }
@@ -90,10 +90,6 @@ func (c *CrossCopy) Run(ctx context.Context, rep Reporter) Result {
 // copyAll runs the pool. Sizes come from the listing, so the totals hold even
 // while several objects are part-way.
 func (c *CrossCopy) copyAll(ctx context.Context, rep Reporter, led *ledger, failedAt []bool) {
-	workers := c.Workers
-	if workers <= 0 {
-		workers = DownloadWorkers
-	}
 	var (
 		mu       sync.Mutex
 		finished int
@@ -102,6 +98,10 @@ func (c *CrossCopy) copyAll(ctx context.Context, rep Reporter, led *ledger, fail
 		wg       sync.WaitGroup
 		total    = c.Describe().TotalBytes
 	)
+	workers := c.Workers
+	if workers <= 0 {
+		workers = TransferWidth(len(c.Items), total)
+	}
 	report := func() { // under mu
 		p := Progress{Bytes: settled, TotalBytes: total, Items: finished, TotalItems: len(c.Items)}
 		for i := range c.Items {

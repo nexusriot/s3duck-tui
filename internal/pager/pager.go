@@ -232,6 +232,17 @@ func (p *Pager) LineStart(ctx context.Context, n int) (int64, error) {
 	return 0, nil
 }
 
+// Buffered returns the bytes from off on that an earlier read left in the
+// cache, up to the end of their chunk; nil when there are none.
+func (p *Pager) Buffered(off int64) []byte {
+	base := off - off%chunkBytes
+	data := p.cache[base]
+	if off-base >= int64(len(data)) {
+		return nil
+	}
+	return data[off-base:]
+}
+
 // trimEnd drops a character cut in half at the end, trimStart one at the
 // start. What is not UTF-8 at all is left alone.
 func trimEnd(b []byte) []byte {

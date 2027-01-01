@@ -558,7 +558,7 @@ upload browser, so a sync never uploads one nor plans deleting it.
 **Phase 2 — `transfer`: parallel download (semaphore pool)**
 
 ```
-sem = make(chan struct{}, d.workers())   // transfer_workers, default DownloadWorkers (4)
+sem = make(chan struct{}, d.workers())   // transfer_workers, default TransferWidth (4, or 8 for small objects)
 
 for each r in todo:
     if ctx.Err() != nil: led.cancel(); break   // checked BEFORE the select
@@ -635,8 +635,8 @@ Each S3 request is a round trip and, on AWS, a line on the bill (a LIST or PUT c
 - **One listing, not one request per key.** A recursive `cp -n` lists the destination once into a set; `rm -r` deletes exactly what one listing found; the overwrite check HEADs fewer than 12 keys and otherwise lists their common prefix, with a page cap so a big bucket is never listed whole.
 - **Bulk deletes.** Marked files in the browser (with safe delete on, their sources once the trash copies are made), undeleting a selection, `rm -r`, and a sync's deletes on S3 go out as `DeleteObjects`, a thousand keys per request (`Model.DeleteKeysEach` reports per key, so a failure still lands on its own row). A folder delete was already batched. The exception is a key XML cannot carry (a control character): a `DeleteObjects` body cannot name it — MinIO read such a batch as a different key and answered success while the object stayed — so `xmlUnsafe` sends those one at a time with `DeleteObject`.
 - **Cache what does not change.** A bucket's region is asked once per `Model` (see *S3 compatibility notes*); a bucket picked from the list on screen is not looked up again with `ListBuckets`.
-- **Don't ask what the listing told you.** Copies take the listed size (no HEAD to choose single-request or multipart) — a safe delete's trash copies included; downloads take the listed ETag to pin a resumable download (no HEAD); `sync --checksum` hashes only same-size pairs — a size difference already decides — and first compares the ETags the listing carried: the same one on both sides of a bucket-to-bucket sync, or a single-part ETag equal to the local file's MD5, proves the content is the same. Only what that leaves open (a changed file, a multipart or SSE-KMS object) costs one HEAD (`ChecksumMode` on), and `GetObjectAttributes` is asked only when the HEAD reported no checksum and the ETag is no help. A tree of 30 unchanged files went from 32 requests to 2. A bulk storage-class change or restore skips, without a HEAD, the objects a marked folder's listing showed need nothing. After an edit the bucket dashboard re-reads the edited section (`RefreshBucketConfig`), not all thirteen; `r` reads everything. The version browser stops paging once the listing has moved past the key.
-- **Latency-bound work runs in parallel.** Headless recursive `cp` runs `transfer_workers` objects at once, a folder copy or move 8 server-side copies at once, and checksum lookups 8 at once. Marked files — copied, moved or pasted (`ops.Copy`), batch-renamed, restored from the trash, put in it by a safe delete, or moved back by an undo — go through `Model.TransferFiles` together: 8 copies at once with their listed sizes, a move's sources removed in `DeleteObjects` batches (a cross-profile move's too, at the latest 5 seconds after the first one landed when more keep landing) — even after a cancel, for the files already copied, so a canceled move leaves no file in two places. One by one they cost a HEAD, a copy and a delete each, in sequence. Folders still go one at a time (each is already parallel inside), and a trash restore keeps two copies of one key in order. Bulk edits of a marked set (`ops.Batch`: storage class, Glacier restore requests, metadata and tags) have no bulk form in the S3 API — each object is a HEAD and a copy in place, a tag read and write, or a restore request — so they cannot cost fewer requests; they run `ops.BatchWorkers` (8) objects at once instead of one after another.
+- **Don't ask what the listing told you.** Copies take the listed size (no HEAD to choose single-request or multipart) — a safe delete's trash copies included; downloads take the listed ETag to pin a resumable download (no HEAD); `sync --checksum` hashes only same-size pairs — a size difference already decides — and first compares the ETags the listing carried: the same one on both sides of a bucket-to-bucket sync, a single-part ETag equal to the local file's MD5, or a multipart one that the local file yields under a usual part size (`MatchesMultipartETag`), proves the content is the same. The last is more than a saving: most multipart objects store nothing else to compare, so a large file with only a new timestamp used to be sent again. Only what that leaves open (a changed file, unusual parts, an SSE-KMS object) costs one HEAD (`ChecksumMode` on), and `GetObjectAttributes` is asked only when the HEAD reported no checksum and the ETag is no help. A tree of 30 unchanged files went from 32 requests to 2. A bulk storage-class change or restore skips, without a HEAD, the objects a marked folder's listing showed need nothing. After an edit the bucket dashboard re-reads the edited section (`RefreshBucketConfig`), not all thirteen; `r` reads everything. The version browser stops paging once the listing has moved past the key.
+- **Latency-bound work runs in parallel.** Uploads, downloads and headless recursive `cp` run `transfer_workers` objects at once (see *Transfer width*), over connections that are kept: the transport holds `idleConnsPerHost` (40) idle ones, where Go's default of 2 made most of a pool's requests open a new one, with its TCP and TLS handshakes. A folder copy or move runs 8 server-side copies at once, and checksum lookups go 8 at once. Marked files — copied, moved or pasted (`ops.Copy`), batch-renamed, restored from the trash, put in it by a safe delete, or moved back by an undo — go through `Model.TransferFiles` together: 8 copies at once with their listed sizes, a move's sources removed in `DeleteObjects` batches (a cross-profile move's too, at the latest 5 seconds after the first one landed when more keep landing) — even after a cancel, for the files already copied, so a canceled move leaves no file in two places. One by one they cost a HEAD, a copy and a delete each, in sequence. Folders still go one at a time (each is already parallel inside), and a trash restore keeps two copies of one key in order. Bulk edits of a marked set (`ops.Batch`: storage class, Glacier restore requests, metadata and tags) have no bulk form in the S3 API — each object is a HEAD and a copy in place, a tag read and write, or a restore request — so they cannot cost fewer requests; they run `ops.BatchWorkers` (8) objects at once instead of one after another.
 
 Selection toggles (`ToggleSelectCurrent`, `SelectAllVisible`, `ClearSelection`), the live filter and the sort keys call `renderList()` directly, avoiding a redundant `List` round-trip on every Space / `/` / `s` press. `Refresh` (`r`/F5) is the one binding that deliberately goes back to the network via `updateList()`. All cursor/list reads now happen **inside** that closure, on the UI goroutine (this also removed the earlier off-goroutine read of list state).
 
@@ -2064,8 +2064,13 @@ them anyway.
 
 ## Transfer width (`transfer_workers`)
 
-`ops.Download` and `ops.Sync` each run a bounded pool; `transfer_workers` sets
-its width per profile (1–16, default `DownloadWorkers` / `SyncWorkers` = 4).
+`ops.Upload`, `ops.Download`, `ops.Sync` and `ops.CrossCopy` each run a bounded
+pool; `transfer_workers` sets its width per profile (1–16). The default is
+`ops.TransferWidth`: 4, or 8 when the objects average 1 MiB or less, because
+those wait for answers rather than for bytes. A bucket-to-bucket sync and the
+command line's server-side copies take 8 too: the server moves the bytes. An
+upload's pool is inside `Model.UploadTargets`, whose first failure stops the
+rest. It used to send a folder one file at a time whatever the setting.
 It widens one job, not the queue — the `jobs.Queue` gate still lets two jobs
 move bytes at once — and `max_bytes_per_sec` still caps everything together.
 The cap of 16 is where a single client stops gaining throughput and starts
@@ -2787,7 +2792,7 @@ code does.
 - **The controller still carried the sync scheduler the refactor had moved.**
   `splitSyncPhases`, `syncWorkerCount`, `indexedOp` and `syncWorkers` lived on
   in `internal/controller/sync.go` with tests of their own, duplicating
-  `ops.SplitSyncPhases` / `ops.SyncWorkerCount` — which is what actually runs.
+  `ops.SplitSyncPhases` / `ops.SyncWorkerCount` (now `TransferWidth`) — which is what actually runs.
   Two copies of a writes-before-deletes barrier, one of them dead and both
   tested, is exactly the drift the refactor existed to remove. Deleted, along
   with `getPosition` (a lookup that reported "not found" as index 0).

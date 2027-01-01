@@ -74,7 +74,7 @@ func writers(m *Model, file string) map[string]func() error {
 			return m.Upload(ctx, file, k, b, nil, func(int64, int64, int, int, string, string) {})
 		},
 		"UploadTargets": func() error {
-			return m.UploadTargets(ctx, b, []UploadTarget{{LocalPath: file, RemotePath: k, Size: 1}}, func(int64, int64, int, int, string, string) {})
+			return m.UploadTargets(ctx, b, []UploadTarget{{LocalPath: file, RemotePath: k, Size: 1}}, 1, func(int64, int64, int, int, string, string) {})
 		},
 		"UploadFile":       func() error { return m.UploadFile(ctx, file, k, b, nil) },
 		"UploadReader":     func() error { return m.UploadReader(ctx, strings.NewReader("x"), k, b) },

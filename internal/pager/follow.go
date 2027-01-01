@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	// overlapBytes is how much already seen text is read again with each
+	// OverlapBytes is how much already seen text is read again with each
 	// piece of new text, to check that the object really grew.
-	overlapBytes = 256
+	OverlapBytes = 256
 	// followMax is how far behind a follower may fall before Skip applies.
 	followMax = 1 << 20
 	// restartBytes is how much of a replaced object is shown.
@@ -30,6 +30,9 @@ type Follower struct {
 	// Skip lets a far-behind follower jump ahead, for a reader that shows the
 	// end of the object; without it every byte is delivered.
 	Skip bool
+	// ahead is the size of version etag while part of it is still unread: the
+	// next Poll reads on without asking for it again.
+	ahead int64
 }
 
 // Update is what one Poll found.
@@ -53,7 +56,7 @@ func Follow(src Source, etag string, size int64, tail []byte) *Follower {
 
 func (f *Follower) keep(data []byte) {
 	f.last = append(f.last, data...)
-	if n := len(f.last) - overlapBytes; n > 0 {
+	if n := len(f.last) - OverlapBytes; n > 0 {
 		f.last = bytes.Clone(f.last[n:])
 	}
 }
@@ -61,9 +64,13 @@ func (f *Follower) keep(data []byte) {
 // Poll looks once. A missing object is an error like any other; the caller
 // decides whether to keep polling.
 func (f *Follower) Poll(ctx context.Context) (Update, error) {
-	etag, size, err := f.src.Stat(ctx)
-	if err != nil {
-		return Update{}, err
+	etag, size := f.etag, f.ahead
+	f.ahead = 0
+	if size == 0 {
+		var err error
+		if etag, size, err = f.src.Stat(ctx); err != nil {
+			return Update{}, err
+		}
 	}
 	if etag == f.etag && size == f.size {
 		return Update{}, nil
@@ -85,7 +92,11 @@ func (f *Follower) Poll(ctx context.Context) (Update, error) {
 	fresh := r.Data[overlap:]
 	f.etag, f.size = etag, f.size+int64(len(fresh))
 	f.keep(fresh)
-	return Update{Data: fresh, More: f.size < size && len(fresh) > 0}, nil
+	more := f.size < size && len(fresh) > 0
+	if more {
+		f.ahead = size
+	}
+	return Update{Data: fresh, More: more}, nil
 }
 
 func (f *Follower) restart(ctx context.Context, etag string, size int64) (Update, error) {

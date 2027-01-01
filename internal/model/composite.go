@@ -2,9 +2,11 @@ package model
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"strconv"
@@ -159,6 +161,79 @@ func encodeSum(algo string, sum []byte) string {
 		return hex.EncodeToString(sum)
 	}
 	return base64.StdEncoding.EncodeToString(sum)
+}
+
+// MatchesMultipartETag reports whether a local file of size bytes is what a
+// multipart ETag was made from, without a request: the part count in the ETag
+// leaves few part sizes that tools use, and one read of the file tries them
+// all. True is proof. False is not: the object may have been cut up another
+// way, or be encrypted so that its ETag is no MD5.
+func MatchesMultipartETag(ctx context.Context, localPath, etag string, size int64) (bool, error) {
+	n := partCount(etag)
+	if n == 0 {
+		return false, nil
+	}
+	var sums []*partSums
+	seen := map[int64]bool{}
+	for _, p := range guessedPartSizes(size) {
+		if !seen[p] && uniformParts(size, p, n) != nil {
+			seen[p] = true
+			sums = append(sums, &partSums{size: p, left: p, part: md5.New(), total: md5.New()})
+		}
+	}
+	if len(sums) == 0 {
+		return false, nil
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	to := make([]io.Writer, len(sums))
+	for i, s := range sums {
+		to[i] = s
+	}
+	got, err := io.CopyBuffer(io.MultiWriter(to...), ctxReader{ctx, f}, make([]byte, 1<<20))
+	if err != nil || got != size {
+		return false, err
+	}
+	for _, s := range sums {
+		if s.etag(n) == etag {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// partSums makes the multipart ETag of what is written to it, for one part
+// size.
+type partSums struct {
+	size, left  int64
+	part, total hash.Hash
+}
+
+func (s *partSums) Write(b []byte) (int, error) {
+	for n := len(b); ; {
+		k := min(int64(len(b)), s.left)
+		s.part.Write(b[:k])
+		b, s.left = b[k:], s.left-k
+		if len(b) == 0 {
+			return n, nil
+		}
+		s.cut()
+	}
+}
+
+func (s *partSums) cut() {
+	s.total.Write(s.part.Sum(nil))
+	s.part.Reset()
+	s.left = s.size
+}
+
+// etag ends the last part, which always holds something.
+func (s *partSums) etag(n int) string {
+	s.cut()
+	return fmt.Sprintf("%s-%d", hex.EncodeToString(s.total.Sum(nil)), n)
 }
 
 // ctxReader ends a long read when ctx does.

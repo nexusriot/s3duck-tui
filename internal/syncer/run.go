@@ -14,7 +14,7 @@ import (
 // RunOptions is what an apply needs from whoever drives it: the TUI's job
 // queue and the profile's width, or nothing at all on the command line.
 type RunOptions struct {
-	// Workers is the pool width; 0 keeps ops' default.
+	// Workers is the pool width; 0 lets the run choose.
 	Workers int
 	// Gate is the TUI's job queue; nil runs at once.
 	Gate ops.Gate
@@ -46,13 +46,17 @@ func (d Direction) Writes() bool { return d != Download }
 // entry i into an upload, a download or a server-side copy.
 func Operation(mdl *model.Model, spec Spec, plan []Op, o RunOptions) *ops.Sync {
 	st := Summarize(plan)
+	workers := o.Workers
+	if workers <= 0 && spec.Dir == Remote {
+		workers = ops.SmallWorkers // the server moves the bytes
+	}
 	return &ops.Sync{
 		Title:      fmt.Sprintf("%s  %s → %s", spec.Dir, spec.SrcLabel(), spec.DstLabel()),
 		Units:      Units(plan),
 		TotalBytes: st.Bytes,
 		// A remote→local sync changes nothing the browser is showing.
 		WritesRemote: spec.Dir.Writes(),
-		Workers:      o.Workers,
+		Workers:      workers,
 		Gate:         o.Gate,
 		Apply: func(ctx context.Context, i int, onProgress func(written int64)) error {
 			return ApplyOp(ctx, mdl, spec, plan[i], onProgress)
