@@ -58,3 +58,56 @@ func TestDrawingWhileSuspended(t *testing.T) {
 		t.Fatal("drawing on a suspended screen did not return")
 	}
 }
+
+// Suspend empties tcell's cells without its lock, so a frame being drawn at
+// that moment used to index past the end of them and take the app down.
+func TestSuspendWhileDrawing(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	s, err := tcell.NewTerminfoScreenFromTty(&nullTty{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pausable{Screen: s}
+	if err := p.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Fini()
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p.Clear()
+			p.Fill('.', tcell.StyleDefault)
+			p.SetContent(79, 23, 'x', nil, tcell.StyleDefault)
+			p.SetCell(79, 23, tcell.StyleDefault, 'x')
+			p.Put(79, 23, "x", tcell.StyleDefault)
+			p.PutStr(0, 23, "a line of text")
+			p.PutStrStyled(0, 23, "a line of text", tcell.StyleDefault)
+			p.Get(79, 23)
+			p.GetContent(79, 23)
+			p.LockRegion(0, 0, 80, 24, false)
+			p.Show()
+		}
+	}()
+	for range 200 {
+		if err := p.Suspend(); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Resume(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	<-stopped
+
+	p.SetContent(1, 1, 'z', nil, tcell.StyleDefault)
+	if got, _, _ := p.Get(1, 1); got != "z" {
+		t.Errorf("after Resume the screen holds %q, want what was drawn", got)
+	}
+}
